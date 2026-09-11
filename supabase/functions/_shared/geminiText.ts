@@ -9,7 +9,7 @@ import { ApiError, extractJSONText, throwClean } from "./errors.ts";
 //
 // Remove this file + the fallback wiring in anthropic.ts once Anthropic billing is restored.
 
-const TEXT_MODEL = Deno.env.get("GEMINI_TEXT_MODEL") ?? "gemini-2.5-flash";
+const TEXT_MODEL = Deno.env.get("GEMINI_TEXT_MODEL") ?? "gemini-flash-latest";
 const BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
 // deno-lint-ignore no-explicit-any
@@ -70,9 +70,12 @@ export async function geminiMessages(
     );
   }
 
+  // Headroom: Gemini flash models spend part of the output budget on internal reasoning, so a
+  // tight limit can yield an empty completion. Give it plenty.
   const generationConfig: Record<string, unknown> = {
-    maxOutputTokens: typeof body.max_tokens === "number" ? Math.max(body.max_tokens, 2048) : 4096,
-    thinkingConfig: { thinkingBudget: 0 },
+    maxOutputTokens: typeof body.max_tokens === "number"
+      ? Math.min(Math.max(body.max_tokens * 2, 4096), 16384)
+      : 8192,
   };
   if (forcedTool) generationConfig.responseMimeType = "application/json";
 
