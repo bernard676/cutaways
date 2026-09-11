@@ -1,0 +1,151 @@
+import type {
+  ConstructionStep,
+  GeneratedKnowledge,
+  Material,
+} from "./knowledge.ts";
+
+// Port of Loupe's AI/InfographicPrompt.swift (itself a port of src/lib/ai/image.ts).
+// Finely tuned, copied verbatim. Two-zone page layout, plain white background (never
+// "transparent"), navy numbered markers, exactly N callouts matching the component list.
+
+// Gemini's image endpoint has no alpha; asking for "transparent" makes it draw a checkerboard.
+const BACKGROUND =
+  "a clean plain white fill, no gradients, no texture, no checkerboard or transparency pattern of any kind";
+
+const ROLE =
+  `ROLE
+You are an architectural illustrator and museum exhibit designer producing one page of a museum-quality educational engineering infographic series -- the kind found in an advanced civil/mechanical engineering textbook or a science museum's exhibit graphics. This is NOT a product render. This is NOT concept art. This is NOT an isolated exploded-CAD parts diagram floating in empty space. Think "editorial infographic page," not "CAD screenshot": a confident, large-scale hero illustration with real information density around it, not a small product shot with a couple of labels.`;
+
+const STYLE =
+  `STYLE
+- Museum-quality educational engineering infographic -- editorial/architectural publication quality, the visual language of a printed textbook page or exhibit panel, not a 3D-modeling portfolio render
+- Ultra-detailed photorealistic architectural visualization, rendered at the level of detail and material realism of a professional architectural visualization studio
+- Technical engineering illustration, BIM/CAD-inspired accuracy, but presented as a finished editorial page, not a bare CAD viewport
+- Physically based rendering (PBR) materials -- realistic, neutral, non-saturated colors, every component physically accurate
+- High information density: this page should read as dense and informative at a glance, not sparse or minimal
+- Background is ${BACKGROUND} -- everywhere outside the illustrated cutaway and the two panels -- with dark navy headings, clean neutral lighting, no gradients, no scenery, no people, no cinematic or dramatic lighting, no concept-art aesthetic
+- Prioritize clarity, education, and engineering accuracy over artistic style -- everything must look technically plausible, not stylized or decorative
+- No mathematical formulas, equations, or symbolic/algebraic notation anywhere in the image
+Style keywords: museum exhibit graphic, engineering textbook page, editorial infographic, architectural cutaway, technical illustration, BIM visualization, isometric cutaway, photorealistic PBR, structural visualization.`;
+
+const LAYOUT =
+  `LAYOUT -- two zones only, nothing else
+This is a page layout, not a single floating object: fill the canvas with confident, magazine-spread composition, generous but not empty white space, and a clear modular grid.
+
+LEFT/CENTER ZONE (roughly 70% of canvas width): one dominant hero illustration -- the large labeled 3D cutaway described below. It should feel like the centerpiece of a textbook spread: large, confidently framed, and rich with visible detail, not a small object adrift in empty white space.
+
+RIGHT COLUMN (a narrow strip, roughly 30% of canvas width, background ${BACKGROUND} -- same as the rest of the canvas -- thin ruled divider from the cutaway zone): exactly two stacked panels, top to bottom:
+1. A "MATERIALS" panel: small bold dark-navy caps header, then a compact vertical list, each row a small solid material-color swatch next to a short label (material name + spec).
+2. A "CONSTRUCTION SEQUENCE" panel directly below it: small bold dark-navy caps header, then a numbered vertical list of short step names, each with its own small outlined numbered circle -- visually distinct from the cutaway's filled navy component markers, so the two numbering systems are never confused with each other.
+Nothing else appears in the right column, and nothing appears above, below, or around these two zones (no title, no other panels, no footer).`;
+
+const CAMERA =
+  `CAMERA
+Large architectural cutaway viewed from a slightly elevated three-quarter isometric perspective, approximately 25° downward, front-left corner view, showing both the exterior and interior structural systems simultaneously, with minimal perspective distortion.`;
+
+const GRAPHIC_DESIGN =
+  `GRAPHIC DESIGN
+- Consistent modular grid, consistent margins, consistent spacing throughout
+- Thin vector-style leader lines, solid navy numbered markers
+- Page background is ${BACKGROUND} -- no floor, ground plane, shadow-catcher, or vignette anywhere outside the illustrated cutaway and the two panels -- muted engineering color palette (navy, charcoal, warm neutrals from the real materials -- no bright saturated accent colors)
+- Panel headers are small bold dark-navy caps with a thin rule beneath them
+- Everything aligned to the grid -- no loose, randomly placed elements`;
+
+const TYPOGRAPHY =
+  `TYPOGRAPHY
+- Panel headers ("MATERIALS", "CONSTRUCTION SEQUENCE"): bold, dark navy, small caps
+- Callout component names: bold black
+- Callout descriptions and panel list body text: regular weight, muted gray
+- One consistent, modern, professional sans-serif typeface family throughout -- no decorative or mismatched fonts, no serif fonts
+- Clear size hierarchy (headers > names > descriptions) so the page is scannable at a glance`;
+
+const CONTENT_RULES =
+  `WHAT NOT TO INCLUDE -- this is a hard requirement
+Only the cutaway and the two panels described in LAYOUT belong in this image. Everything else about this topic (full description, key features, dimensions, how-it-works explanation, failure modes, related topics, trivia) is already shown elsewhere in the app's own UI, so none of it belongs here. Do NOT render:
+- A title, headline, subtitle, or any text banner
+- A "key features", "at a glance", "typical dimensions", or "common loads" panel
+- A "how it works" / engineering-principle panel, or any formulas or equations
+- A "potential issues" / failure-modes panel
+- A "foundation/system types" comparison panel
+- A "related systems" panel, an "interactive explanation" panel, or a "did you know" footer
+- Any panel, box, sidebar, or block of paragraph text beyond the two panels in LAYOUT`;
+
+const CALLOUT_FORMAT =
+  `CALLOUT FORMAT -- match this exactly, it's the core of the image
+Each callout is a small solid navy circle containing a white number, placed directly on its component on the cutaway. A thin leader line (straight, or a single clean bend) runs from the marker out to a two-line label positioned in a column just outside the illustration's left or right edge:
+- Line 1: the component name in bold black text.
+- Line 2, directly beneath it: a short muted-gray description, one line, under 10 words.
+Distribute callouts evenly between a left column and a right column (roughly half on each side, whichever side is physically closer to that component), each column's labels stacked top-to-bottom in reading order with even vertical spacing -- not clustered, not overlapping.`;
+
+const TEXT_RULES =
+  `LABEL RULES
+- On the cutaway: the numbered callouts described in CALLOUT FORMAT below.
+- In the MATERIALS and CONSTRUCTION SEQUENCE panels: the short list text described in LAYOUT.
+- All on-image text MUST be in clear, legible English, set in a clean technical sans-serif font.
+- Never render invented characters, garbled glyphs, or any non-English language.`;
+
+function buildMaterialRealism(materials: Material[]): string {
+  const materialList = materials
+    .map((m) => `- ${m.name} (${m.spec})`)
+    .join("\n");
+  return `MATERIAL REALISM -- this is what separates a professional render from a toy diagram
+Render every visible surface on the cutaway with its real, distinct material texture and color -- never a flat, generic gray or single-tone shape. This subject's actual materials are:
+${materialList}
+Use this list for two things: (1) informing each surface's real-world texture and color on the cutaway itself -- individual wood grain on framing members, a rough poured-concrete surface, loose individual stones in gravel, visible layered striation in soil/backfill, a matte rubber or polymer sheen on membranes, a visible foam-cell texture on rigid insulation, brushed or galvanized metal on fasteners/hardware/rebar, distinct siding/cladding texture; and (2) the content of the MATERIALS panel described in LAYOUT below -- each swatch color must match how that material actually looks on the cutaway. Show the full surrounding context needed to understand the assembly (e.g. adjoining structure, surrounding ground) in the same richness of detail as the subject itself.`;
+}
+
+function buildConstructionSequence(construction: ConstructionStep[]): string {
+  return [...construction]
+    .sort((a, b) => a.order - b.order)
+    .map((s) => `${s.order}. ${s.title}`)
+    .join("\n");
+}
+
+export function buildInfographicPrompt(knowledge: GeneratedKnowledge): string {
+  const calloutList = knowledge.components
+    .map((c, i) => `${i + 1}. ${c.name} — ${c.does}`)
+    .join("\n");
+
+  const n = knowledge.components.length;
+  const numberingRules =
+    `NUMBERING INTEGRITY -- this is a hard requirement
+- Every one of the ${n} components listed below must be labeled on the cutaway -- do not omit any, and do not add labels for anything not in this list.
+- Marker numbers 1 through ${n} must each appear exactly once on the cutaway, with no duplicate or repeated numbers anywhere in the image.
+- Each marker connects via exactly one non-crossing leader line to exactly one two-line label.
+- Copy each label's name (line 1) exactly as given below, verbatim -- do not paraphrase, abbreviate, merge multiple components into a single label, or misspell any word. The description (line 2) may be shortened to fit, but must stay accurate to the text given.
+- The construction sequence panel's own step numbers are a separate numbering system from the cutaway's component markers; do not mix the two.`;
+
+  return `${ROLE}
+
+${STYLE}
+
+${LAYOUT}
+
+${CAMERA}
+
+${GRAPHIC_DESIGN}
+
+${TYPOGRAPHY}
+
+SUBJECT
+Create a highly detailed, technically accurate 3D cutaway illustration of: ${knowledge.imagePrompt}
+Cut away surrounding material/context so the complete internal assembly is visible. The illustration should be technically understandable rather than decorative.
+
+${buildMaterialRealism(knowledge.materials)}
+
+CONSTRUCTION SEQUENCE panel content (step number, name only):
+${buildConstructionSequence(knowledge.construction)}
+
+${CALLOUT_FORMAT}
+
+Components to callout on the cutaway (name — description):
+${calloutList}
+
+${numberingRules}
+
+${CONTENT_RULES}
+
+${TEXT_RULES}
+
+Landscape composition.`;
+}
