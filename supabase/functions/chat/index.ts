@@ -3,12 +3,12 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
-import { messages, TEXT_MODEL } from "../_shared/anthropic.ts";
+import { messages } from "../_shared/openai.ts";
 import { GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
 // POST { topicId: string, message: string, componentId?: string }
 // Port of Loupe's Backend/ChatRepository.swift send() + buildSystemPrompt + ChatGenerator.reply.
-// Persists the user row first, calls Claude, persists the assistant row (or a canned apology on
+// Persists the user row first, calls OpenAI, persists the assistant row (or a canned apology on
 // failure), returns { reply }. The message list read stays client-side (RLS select_own).
 
 const HISTORY_LIMIT = 12;
@@ -111,7 +111,7 @@ Deno.serve(async (req) => {
     let reply: string;
     try {
       const blocks = await messages(
-        { model: TEXT_MODEL, max_tokens: 1024, system, messages: turns },
+        { system, turns, maxTokens: 1024, userId: user.id },
         "chat",
       );
       reply = blocks.find((b) => b.type === "text")?.text ?? "";

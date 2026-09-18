@@ -3,7 +3,9 @@
 Server-side pipeline for the Loupe / Visualpedia apps. Added 2026-09-10 in the Loupe
 `security-hardening` pass: the AI generation, chat, and image-identification pipeline used to
 run in the client (with the Anthropic + Gemini keys embedded in the app binary). It now runs
-here, behind the user's JWT, with the provider keys held as function secrets.
+here, behind the user's JWT, with the provider key held as a function secret. As of 2026-09-15
+the whole pipeline (text, vision, and image) runs on OpenAI only — Anthropic and Gemini have
+been removed, not just as a fallback.
 
 - **Runtime:** Deno (Supabase Edge Functions).
 - **DB access:** service role (`_shared/supabaseAdmin.ts`) — bypasses RLS. All knowledge-graph
@@ -32,11 +34,11 @@ POST { query: string (≤200 chars), parentContext?: string }
 Inserts a `visualpedia_generations` row (`status: understanding`) and returns immediately, then
 runs the pipeline in `EdgeRuntime.waitUntil`:
 
-1. `knowledge` — Anthropic tool call, schema `_shared/knowledge.ts:KNOWLEDGE_JSON_SCHEMA`
+1. `knowledge` — OpenAI forced tool call, schema `_shared/knowledge.ts:KNOWLEDGE_JSON_SCHEMA`
 2. `components` — insert topic + components + relationships (service role, `created_by = user`)
-3. `image` — Gemini infographic (`_shared/infographicPrompt.ts`) → upload to
+3. `image` — OpenAI infographic (`_shared/infographicPrompt.ts`) → upload to
    `visualpedia-topic-images/{topicId}.png` → set `image_url` / `image_storage_path`
-4. hotspot detection — Anthropic vision → `visualpedia_components.metadata.bbox`
+4. hotspot detection — OpenAI vision → `visualpedia_components.metadata.bbox`
 5. `finalizing` → `complete` (with `topic_id`), or `failed` (with `error`)
 
 The client polls the `visualpedia_generations` row (RLS `select_own`) and maps `status` to its
@@ -56,7 +58,7 @@ POST { topicId: string, message: string (≤4000), componentId?: string }
 → 200 { reply: string }
 ```
 Builds the system prompt (topic + optional component + last 12 messages), persists the user
-row, calls Claude, persists the assistant row (or a canned apology row + a 502 on model
+row, calls OpenAI, persists the assistant row (or a canned apology row + a 502 on model
 failure). The client only *reads* history (RLS `select_own`). Rate limit: **60/hour**.
 
 ### `identify` — name the subject in a photo
@@ -64,7 +66,7 @@ failure). The client only *reads* history (RLS `select_own`). Rate limit: **60/h
 POST { imageBase64: string (≤~6.7 MB → ~5 MB decoded), contentType: "image/jpeg"|"image/png"|"image/webp"|"image/gif" }
 → 200 { label: string|null, detail: string|null, alternatives: string[] }
 ```
-Anthropic vision. `label` is null when the photo isn't a nameable physical subject. Rate
+OpenAI vision. `label` is null when the photo isn't a nameable physical subject. Rate
 limit: **30/hour**. (The client downscales to a 1024px JPEG before sending.)
 
 ### `delete-account` — permanent account deletion (App Store 5.1.1(v))
@@ -91,6 +93,66 @@ Inserts into `visualpedia_content_reports` (`status: open`). Rate limit: **20/ho
 
 ---
 
+## Notebooks, adaptive explanations & illustrations (added 2026-09-13/14)
+
+Three iOS-only Loupe features (the RN client doesn't have these screens). Same posture as
+above: service-role-only writes on every new table, private path-scoped storage buckets
+(not the public `visualpedia-topic-images` pattern), per-user rate limits.
+
+### `process-notebook-upload` — "upload → learning experience"
+```
+POST { notebookId: string, sourceType: "pdf"|"image"|"text", storagePath?: string,
+       originalFilename?: string, textContent?: string }
+→ 202 { itemId: string }
+```
+Verifies `notebookId` belongs to the caller, inserts a `visualpedia_notebook_items` row
+(`status: queued`), returns immediately, then in `EdgeRuntime.waitUntil`:
+
+1. `extracting` — for `pdf`/`image`, download the file from `visualpedia-notebook-uploads` and
+   base64-encode it; `text` sources skip this (the client sent `textContent` directly).
+2. `structuring` — one forced OpenAI tool call grounded in the attached source (PDF via a
+   `document` content block — net-new, not used anywhere else in this codebase — or `image`, or
+   plain text), schema in `_shared/learningMaterial.ts`. Unlike topic generation, this is
+   explicitly *not* open-domain — the prompt instructs the model to stay grounded in what the
+   source actually contains.
+3. `complete` (with `learning_material`), or `failed` (with `error`).
+
+Rate limit: **10/hour, 30/day**.
+
+### `explain` — adaptive explanations
+```
+POST { topicId: string, level: "beginner"|"intermediate"|"expert", componentId?: string }
+→ 200 { content: string, cached: bool }
+```
+Cache-first against `visualpedia_topic_explanations` (a shared cache like the knowledge graph —
+`SELECT` for any authenticated user, no client insert/update). On a miss: load the topic (+
+component if given), build a level-conditioned system prompt (mirrors `chat`'s
+`buildSystemPrompt` but single-turn, no history), one unforced OpenAI call, upsert the cache
+row. A concurrent duplicate insert on the same `(topic_id, component_id, level)` is a benign
+race (the unique index enforces one row; either request's content is equally valid to serve).
+Rate limit: **30/hour, 120/day**.
+
+### `generate-notebook-illustration` — "what can be illustrated here?"
+```
+POST { itemId: string, focus?: { kind: "section"|"keyConcept"|"flashcard", index: number } }
+→ 202 { illustrationIds: string[] }
+```
+`focus` given ("manual") = exactly 1 illustration for that specific card; omitted ("auto") = up
+to 3, scanning the whole note. Loads the item's `learning_material`, calls
+`_shared/illustrationSpec.ts:generateIllustrationSpecs(...)` (forced OpenAI tool call producing
+`label`/`imagePrompt`/`components`/`materials`/`construction` per idea — materials/construction
+may be empty arrays when the subject has no physical parts or sequence), inserts one `queued`
+`visualpedia_notebook_illustrations` row per idea, returns their ids immediately, then in
+`EdgeRuntime.waitUntil` generates each image **sequentially** (not parallel — keeps the job
+inside the wall-clock budget and avoids bursting OpenAI) by reusing `_shared/openaiImage.ts:
+generateImage` / `_shared/infographicPrompt.ts:buildInfographicPrompt` **verbatim** — the exact
+same cutaway template `generate` uses for topics, just fed an OpenAI-derived spec instead of a
+topic-generation result. Uploads to `visualpedia-notebook-illustrations/{userId}/{itemId}/
+{illustrationId}.png`. Rate limit: **6/hour, 20/day** (image generation is the most expensive
+op in the app — see `Loupe/docs/PRICING.md`).
+
+---
+
 ## Shared modules (`_shared/`)
 
 | File | Purpose | Ported from |
@@ -100,15 +162,29 @@ Inserts into `visualpedia_content_reports` (`status: open`). Rate limit: **20/ho
 | `auth.ts` | `requireUser(req)` → `{id, email}` or 401; `HttpError` | — |
 | `rateLimit.ts` | `enforce(userId, bucket, {perHour, perDay})` via `visualpedia_rate_limit_hit()` | — |
 | `errors.ts` | `ApiError`, `throwClean`, `GENERIC_ERROR_MESSAGE` | `Loupe AI/AIError.swift` |
-| `anthropic.ts` | Messages API client + `visionAskJSON` + `extractJSON` | `AnthropicClient.swift` / `VisionClient.swift` |
-| `gemini.ts` | `generateImage(knowledge)` | `GeminiClient.swift` |
+| `openai.ts` | Responses API client (`messages`, `askForStructuredJSON`) + `visionAskJSON` + `extractJSON` | `AnthropicClient.swift` / `VisionClient.swift` |
+| `openaiImage.ts` | `generateImage(knowledge)` — Images API | `GeminiClient.swift` |
 | `knowledge.ts` | `SYSTEM_PROMPT`, `KNOWLEDGE_JSON_SCHEMA`, `generateKnowledge` | `KnowledgeGenerator.swift` |
 | `infographicPrompt.ts` | `buildInfographicPrompt(knowledge)` | `InfographicPrompt.swift` |
 | `hotspots.ts` | `detectHotspots`, `clampBox` | `HotspotDetector.swift` |
 | `slug.ts` | `makeSlug`, `uniqueSlug` | `Slug.swift` + `GenerationPipeline.uniqueSlug` |
 | `pipeline.ts` | `runGenerationPipeline`, `ensureTopicImage` | `Services/GenerationPipeline.swift` |
+| `learningMaterial.ts` | `LEARNING_MATERIAL_JSON_SCHEMA`, `generateLearningMaterial` | `Models/Notebook.swift` |
+| `notebookPipeline.ts` | `runNotebookPipeline` (extract → structure → complete/failed) | `Services/NotebookUploadPipeline.swift` |
+| `illustrationSpec.ts` | `generateIllustrationSpecs` — "what can be illustrated here?" | — (net-new, no client-side equivalent) |
+| `notebookIllustrationPipeline.ts` | `runNotebookIllustrationPipeline` (sequential image generation) | — |
 
-Models: `claude-sonnet-5` (text + vision), `gemini-3-pro-image-preview` ("Nano Banana Pro").
+`openai.ts` also exports `askForStructuredJSON` — a forced tool-call helper (OpenAI Responses
+API `tools`/`tool_choice`) that additionally accepts a PDF `input_file` attachment; every schema
+above (`knowledge.ts`, `learningMaterial.ts`, `illustrationSpec.ts`) goes through this one
+function. `infographicPrompt.ts`'s `buildInfographicPrompt` / `openaiImage.ts`'s `generateImage`
+are typed against a narrower `InfographicSubject` interface (just
+`imagePrompt`/`materials`/`construction`/`components`) so `illustrationSpec.ts` can drive the
+exact same template from an OpenAI-derived spec instead of a full topic-generation result.
+
+Models: `OPENAI_TEXT_MODEL` (default `gpt-4.1`, text + vision), `OPENAI_IMAGE_MODEL` (default
+`gpt-image-2.5-flare`, infographic). Both are `Deno.env` overrides in `_shared/openai.ts` /
+`_shared/openaiImage.ts` — bump the default there when a newer model should become standard.
 
 ---
 
@@ -118,16 +194,21 @@ Set in **Dashboard → Edge Functions → Secrets** or the CLI:
 
 ```bash
 supabase secrets set --project-ref llcdfbugfgvpbnebejlh \
-  ANTHROPIC_API_KEY=sk-ant-... \
-  GEMINI_API_KEY=...
+  OPENAI_API_KEY=sk-...
 ```
+
+Optional overrides (defaults live in `_shared/openai.ts` / `_shared/openaiImage.ts`):
+`OPENAI_TEXT_MODEL`, `OPENAI_IMAGE_MODEL`.
 
 `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are injected automatically for deployed
 functions (only needed explicitly for `supabase functions serve`, in `supabase/functions/.env`).
 
-> ⚠️ The keys that shipped in the old client builds (`sk-ant-api03-d1FIL7…`, `AQ.Ab8RN6…`)
-> are **compromised** — rotate them before setting the secrets. Until the secrets are set,
-> every AI function returns `500 { "error": "The server is missing its … key." }`.
+> ⚠️ `ANTHROPIC_API_KEY` and `GEMINI_API_KEY` are no longer read by any function — remove them
+> from the project's secrets once `OPENAI_API_KEY` is confirmed working, so a stale/compromised
+> key isn't sitting around unused. The keys that shipped in the old client builds
+> (`sk-ant-api03-d1FIL7…`, `AQ.Ab8RN6…`) were already flagged **compromised**; rotate/revoke them
+> at the provider regardless. Until `OPENAI_API_KEY` is set, every AI function returns
+> `500 { "error": "The server is missing its … key." }`.
 
 Rate limiting needs no secret — it uses `visualpedia_rate_limits` + the
 `visualpedia_rate_limit_hit()` SQL function (migration `20260910222057_rate_limit_fn.sql`).
@@ -140,6 +221,7 @@ Via the Supabase MCP (`deploy_edge_function`) or the CLI:
 
 ```bash
 supabase functions deploy generate ensure-topic-image chat identify delete-account report-content \
+  process-notebook-upload explain generate-notebook-illustration \
   --project-ref llcdfbugfgvpbnebejlh
 ```
 
@@ -150,7 +232,7 @@ Keep `verify_jwt` on for all of them.
 ```bash
 supabase start
 supabase functions serve --env-file supabase/functions/.env
-# .env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY
+# .env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, OPENAI_API_KEY
 
 # smoke test (needs a real user JWT from a signed-in session)
 curl -sX POST http://localhost:54321/functions/v1/identify \
@@ -161,6 +243,9 @@ curl -sX POST http://localhost:54321/functions/v1/identify \
 ## Related
 
 - Migrations: `../migrations/20260910221923_server_side_pipeline_and_moderation.sql`,
-  `../migrations/20260910222057_rate_limit_fn.sql`
-- Loupe-side docs: `Loupe/API.md` §0, `Loupe/BACKEND.md`, `Loupe/ARCHITECTURE.md`,
-  `Loupe/docs/APP_STORE_SUBMISSION.md`
+  `../migrations/20260910222057_rate_limit_fn.sql`,
+  `../migrations/20260913180000_notebooks.sql`,
+  `../migrations/20260913180100_topic_explanations.sql`,
+  `../migrations/20260913200000_notebook_illustrations.sql`
+- Loupe-side docs: `Loupe/API.md` §0/§1d, `Loupe/BACKEND.md`, `Loupe/ARCHITECTURE.md`,
+  `Loupe/docs/APP_STORE_SUBMISSION.md`, `Loupe/docs/PRICING.md` (notebook illustration cost)

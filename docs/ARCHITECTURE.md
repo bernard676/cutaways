@@ -61,6 +61,12 @@ visible to anyone who unpacks the installed app. This is a deliberate, documente
 
 ## The generation pipeline
 
+> **⚠️ 2026-09-10:** the pipeline now also exists as Supabase Edge Functions
+> ([`supabase/functions/`](../supabase/functions/README.md)), used by the Loupe iOS app. This
+> RN client hasn't been migrated and the description below still reflects it — but the DB
+> migration that closes client write access is live on prod, so `runGeneration()`'s direct
+> writes currently fail until this client is repointed at the `generate` function.
+
 `runGeneration()` in [`src/services/generation.ts`](../src/services/generation.ts) runs the
 whole search → knowledge → image flow in-process. There is no server job and no Realtime
 subscription: the function reports each phase through an `onPhase` callback that

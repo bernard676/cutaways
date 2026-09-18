@@ -24,14 +24,18 @@ Deno.serve(async (req) => {
     if (!topicId) return jsonResponse({ error: "topicId is required" }, 400);
 
     const admin = supabaseAdmin();
-    const result = await ensureTopicImage(admin, topicId);
+    const result = await ensureTopicImage(admin, topicId, user.id);
     return jsonResponse(result, 200);
   } catch (err) {
     if (err instanceof HttpError) {
       return jsonResponse({ error: err.message }, err.status);
     }
     if (err instanceof ApiError) {
-      return jsonResponse({ error: err.message }, err.status >= 400 ? err.status : 502);
+      // Never relay the upstream provider's raw status as this function's own HTTP status --
+      // a provider 401/403 (bad API key) would otherwise collide with 401 meaning "your
+      // Supabase session expired" (see HttpError above) and mislead the client.
+      const status = err.status === 429 || err.status >= 500 ? err.status : 502;
+      return jsonResponse({ error: err.message }, status);
     }
     console.error("ensure-topic-image: unexpected error", String(err));
     return jsonResponse({ error: GENERIC_ERROR_MESSAGE }, 500);

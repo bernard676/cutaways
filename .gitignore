@@ -43,3 +43,6 @@ example
 /ios
 /android
 .npm-cache/
+
+# Supabase CLI local state (project ref, tool versions) — machine-local, not source
+supabase/.temp/

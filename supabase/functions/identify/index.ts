@@ -2,11 +2,11 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
-import { visionAskJSON } from "../_shared/anthropic.ts";
+import { visionAskJSON } from "../_shared/openai.ts";
 import { ApiError, GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
 // POST { imageBase64: string, contentType: string }
-// Port of Loupe's AI/SubjectIdentifier.swift. Claude vision names the single most prominent
+// Port of Loupe's AI/SubjectIdentifier.swift. OpenAI vision names the single most prominent
 // subject in a photo. Returns { label, detail, alternatives }.
 
 const PROMPT =
@@ -78,6 +78,7 @@ Deno.serve(async (req) => {
       prompt: PROMPT,
       imageBase64,
       contentType,
+      userId: user.id,
     });
     const result = normalize(raw);
     console.log("identify: result", {

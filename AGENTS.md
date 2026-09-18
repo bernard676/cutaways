@@ -10,17 +10,25 @@ explorable knowledge (components, relationships, materials, construction steps, 
 AI chat, recursive drill-down into sub-components).
 
 - Routes live under `src/app` (expo-router auto-detects this instead of `app/`).
-- **No backend at all** -- Supabase is Postgres + Auth + Storage only (no Edge Functions). The
-  app calls Anthropic (text / chat / vision) and Google Gemini (images) directly from the
-  client (`src/lib/ai/{llm,image,chat,vision}.ts`, plain `fetch`, no Node SDKs) and writes
+- **⚠️ 2026-09-10: Edge Functions now exist** (`supabase/functions/`, see that dir's
+  `README.md`). The Loupe iOS app's `security-hardening` pass moved the whole
+  generation/chat/identify pipeline server-side (service role, provider keys as function
+  secrets). **This RN client has NOT been migrated yet** — it still does everything below.
+  Repointing it at `generate` / `chat` / `identify` / `ensure-topic-image` / `delete-account`
+  / `report-content` and deleting `EXPO_PUBLIC_ANTHROPIC_API_KEY` / `EXPO_PUBLIC_GEMINI_API_KEY`
+  is the tracked follow-up. The DB migration that reverts client write access
+  (`20260910221923_...`) IS applied to prod, so direct client writes to the knowledge tables
+  now fail — this RN client's `runGeneration()` is currently broken against prod until it's
+  repointed.
+- The RN app calls Anthropic (text / chat / vision) and Google Gemini (images) directly from
+  the client (`src/lib/ai/{llm,image,chat,vision}.ts`, plain `fetch`, no Node SDKs) and wrote
   results straight to Postgres/Storage under the signed-in user's own RLS-scoped session. This
   was a deliberate trade-off: the alternative (Edge Functions) kept hitting Supabase CLI
   auth/IPv6 friction in this environment, and the user chose to accept API keys being bundled
   into the client (`EXPO_PUBLIC_*` env vars, visible in the installed app) rather than keep
-  fighting deployment. Revisit before any public release. `src/services/generation.ts`'s
-  `runGeneration()` drives the whole search->knowledge->image pipeline in-process;
-  `src/hooks/use-generation.ts` just mirrors its phase callback into state (no Realtime
-  subscription needed -- the client *is* the process).
+  fighting deployment. `src/services/generation.ts`'s `runGeneration()` drives the whole
+  search->knowledge->image pipeline in-process; `src/hooks/use-generation.ts` just mirrors its
+  phase callback into state.
 - This Supabase project is shared across apps -- every table/type/function/index/policy/bucket
   is prefixed `visualpedia_`. Always go through `src/lib/tables.ts` (`Tables`, `Buckets`)
   rather than hardcoding table name strings.

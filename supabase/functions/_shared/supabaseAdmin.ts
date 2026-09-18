@@ -18,3 +18,5 @@ export function supabaseAdmin(): SupabaseClient {
 }
 
 export const TOPIC_IMAGES_BUCKET = "visualpedia-topic-images";
+export const NOTEBOOK_UPLOADS_BUCKET = "visualpedia-notebook-uploads";
+export const NOTEBOOK_ILLUSTRATIONS_BUCKET = "visualpedia-notebook-illustrations";

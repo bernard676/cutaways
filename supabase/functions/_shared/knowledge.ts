@@ -1,8 +1,8 @@
-import { messages, TEXT_MODEL } from "./anthropic.ts";
+import { askForStructuredJSON } from "./openai.ts";
 import { ApiError } from "./errors.ts";
 
 // Port of Loupe's AI/KnowledgeGenerator.swift (itself a port of src/lib/ai/llm.ts).
-// Forces Claude into a single tool call so the response is always a JSON object matching
+// Forces OpenAI into a single tool call so the response is always a JSON object matching
 // KNOWLEDGE_JSON_SCHEMA. SYSTEM_PROMPT and the schema are load-bearing — copied verbatim.
 
 export type RelationshipType =
@@ -217,41 +217,34 @@ export function buildUserPrompt(query: string, context?: string | null): string 
 export async function generateKnowledge(
   query: string,
   parentContext?: string | null,
+  userId?: string | null,
 ): Promise<GeneratedKnowledge> {
-  const blocks = await messages(
-    {
-      model: TEXT_MODEL,
-      max_tokens: 4096,
-      system: SYSTEM_PROMPT,
-      messages: [
-        { role: "user", content: buildUserPrompt(query, parentContext) },
-      ],
-      tools: [
-        {
-          name: "emit_structured_knowledge",
-          description: "Emit the structured knowledge for the requested topic.",
-          input_schema: KNOWLEDGE_JSON_SCHEMA,
-        },
-      ],
-      tool_choice: { type: "tool", name: "emit_structured_knowledge" },
+  const raw = await askForStructuredJSON({
+    scope: "llm",
+    system: SYSTEM_PROMPT,
+    textPrompt: buildUserPrompt(query, parentContext),
+    tool: {
+      name: "emit_structured_knowledge",
+      description: "Emit the structured knowledge for the requested topic.",
+      input_schema: KNOWLEDGE_JSON_SCHEMA,
     },
-    "llm",
-  );
+    maxTokens: 4096,
+    userId,
+  });
 
-  const toolUse = blocks.find((b) => b.type === "tool_use" && b.input);
-  if (!toolUse?.input) {
+  if (raw == null) {
     throw new ApiError(
-      "Claude returned no tool call",
+      "OpenAI returned no tool call",
       "llm",
-      "Anthropic",
+      "OpenAI",
       0,
       false,
     );
   }
-  return normalizeKnowledge(toolUse.input);
+  return normalizeKnowledge(raw);
 }
 
-// Defensive normalization — Claude honours the schema, but never trust it blindly before
+// Defensive normalization — OpenAI honours the schema, but never trust it blindly before
 // writing rows.
 // deno-lint-ignore no-explicit-any
 function normalizeKnowledge(raw: any): GeneratedKnowledge {

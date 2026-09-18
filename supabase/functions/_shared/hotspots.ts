@@ -1,4 +1,4 @@
-import { visionAskJSON } from "./anthropic.ts";
+import { visionAskJSON } from "./openai.ts";
 
 // Port of Loupe's AI/HotspotDetector.swift (src/lib/ai/hotspots.ts). After the infographic is
 // generated, ask a vision model to locate each labeled component's shape on the cutaway.
@@ -52,6 +52,7 @@ export async function detectHotspots(
   imageBase64: string,
   contentType: string,
   componentNames: string[],
+  userId?: string | null,
 ): Promise<Record<string, BoundingBox>> {
   if (componentNames.length === 0) return {};
 
@@ -64,6 +65,7 @@ export async function detectHotspots(
       imageBase64,
       contentType,
       silent: true,
+      userId,
     });
   } catch (err) {
     console.warn("hotspots: vision call failed, continuing without hotspots", String(err));

@@ -4,9 +4,10 @@ import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { runGenerationPipeline } from "../_shared/pipeline.ts";
+import { DEFAULT_ILLUSTRATION_STYLE, isIllustrationStyle } from "../_shared/infographicPrompt.ts";
 import { GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
-// POST { query: string, parentContext?: string }
+// POST { query: string, parentContext?: string, style?: "infographic" | "sketch" }
 // Inserts a visualpedia_generations row, returns { generationId } immediately (202), then runs
 // the knowledge -> components -> image -> hotspots pipeline in the background. The client polls
 // the generations row (GET via PostgREST, RLS select_own) mapping status -> progress.
@@ -28,11 +29,12 @@ Deno.serve(async (req) => {
     if (query.length > 200) {
       return jsonResponse({ error: "query is too long" }, 400);
     }
+    const style = isIllustrationStyle(body.style) ? body.style : DEFAULT_ILLUSTRATION_STYLE;
 
     const admin = supabaseAdmin();
     const { data: generation, error } = await admin
       .from("visualpedia_generations")
-      .insert({ query, created_by: user.id, status: "understanding" })
+      .insert({ query, created_by: user.id, status: "understanding", style })
       .select("id")
       .single();
     if (error || !generation) {
@@ -50,6 +52,7 @@ Deno.serve(async (req) => {
         userId: user.id,
         query,
         parentContext,
+        style,
       }),
     );
 

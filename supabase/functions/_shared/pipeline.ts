@@ -5,7 +5,8 @@ import {
   generateKnowledge,
   structuredKnowledge,
 } from "./knowledge.ts";
-import { generateImage, type GeneratedImage } from "./gemini.ts";
+import { generateImage, type GeneratedImage } from "./openaiImage.ts";
+import { DEFAULT_ILLUSTRATION_STYLE, type IllustrationStyle } from "./infographicPrompt.ts";
 import { detectHotspots } from "./hotspots.ts";
 import { uniqueSlug } from "./slug.ts";
 import { ApiError } from "./errors.ts";
@@ -37,17 +38,23 @@ async function setStatus(
   }
 }
 
+// Each render gets its own object (`{topicId}/{uuid}.png`) instead of overwriting a single
+// `{topicId}.png` -- a regenerate used to silently replace the previous render in place, so its
+// public URL never changed and clients had no way to tell a new image had landed (and no way to
+// keep showing the old one). Old renders are simply left in storage; nothing reads them by a
+// guessed path anymore, only via the URL the DB row (or a client that cached it) points at.
 async function uploadTopicImage(
   admin: SupabaseClient,
   topicId: string,
   image: GeneratedImage,
-): Promise<string> {
-  const path = `${topicId}.png`;
+): Promise<{ publicUrl: string; path: string }> {
+  const path = `${topicId}/${crypto.randomUUID()}.png`;
   const { error } = await admin.storage
     .from(TOPIC_IMAGES_BUCKET)
-    .upload(path, image.bytes, { contentType: image.contentType, upsert: true });
+    .upload(path, image.bytes, { contentType: image.contentType, upsert: false });
   if (error) throw error;
-  return admin.storage.from(TOPIC_IMAGES_BUCKET).getPublicUrl(path).data.publicUrl;
+  const publicUrl = admin.storage.from(TOPIC_IMAGES_BUCKET).getPublicUrl(path).data.publicUrl;
+  return { publicUrl, path };
 }
 
 // Best-effort — a failure is a no-op + a warning log.
@@ -55,6 +62,7 @@ async function detectAndStoreHotspots(
   admin: SupabaseClient,
   image: GeneratedImage,
   components: Array<{ id: string; name: string }>,
+  userId?: string | null,
 ) {
   if (components.length === 0) return;
   const imageBase64 = bytesToBase64(image.bytes);
@@ -62,6 +70,7 @@ async function detectAndStoreHotspots(
     imageBase64,
     image.contentType,
     components.map((c) => c.name),
+    userId,
   );
   for (const c of components) {
     const bbox = boxes[c.name];
@@ -78,6 +87,7 @@ async function persistKnowledge(
   admin: SupabaseClient,
   knowledge: GeneratedKnowledge,
   userId: string,
+  style: IllustrationStyle,
 ): Promise<{ topicId: string; components: Array<{ id: string; name: string }> }> {
   const slug = await uniqueSlug(admin, knowledge.slug || knowledge.title);
 
@@ -90,6 +100,7 @@ async function persistKnowledge(
       domain: knowledge.domain,
       structured_knowledge: structuredKnowledge(knowledge),
       created_by: userId,
+      image_style: style,
     })
     .select("id")
     .single();
@@ -149,24 +160,25 @@ export async function runGenerationPipeline(opts: {
   userId: string;
   query: string;
   parentContext?: string | null;
+  style?: IllustrationStyle;
 }): Promise<void> {
-  const { admin, generationId, userId, query, parentContext } = opts;
+  const { admin, generationId, userId, query, parentContext, style = DEFAULT_ILLUSTRATION_STYLE } = opts;
   try {
     await setStatus(admin, generationId, "knowledge");
-    const knowledge = await generateKnowledge(query, parentContext);
+    const knowledge = await generateKnowledge(query, parentContext, userId);
 
     await setStatus(admin, generationId, "components");
-    const { topicId, components } = await persistKnowledge(admin, knowledge, userId);
+    const { topicId, components } = await persistKnowledge(admin, knowledge, userId, style);
 
     await setStatus(admin, generationId, "image");
-    const image = await generateImage(knowledge);
-    const publicUrl = await uploadTopicImage(admin, topicId, image);
+    const image = await generateImage(knowledge, style, userId);
+    const { publicUrl, path } = await uploadTopicImage(admin, topicId, image);
     await admin
       .from("visualpedia_topics")
-      .update({ image_url: publicUrl, image_storage_path: `${topicId}.png` })
+      .update({ image_url: publicUrl, image_storage_path: path })
       .eq("id", topicId);
 
-    await detectAndStoreHotspots(admin, image, components);
+    await detectAndStoreHotspots(admin, image, components, userId);
 
     await setStatus(admin, generationId, "finalizing");
     await setStatus(admin, generationId, "complete", { topic_id: topicId });
@@ -179,11 +191,11 @@ export async function runGenerationPipeline(opts: {
   }
 }
 
-// Port of ensureTopicImage — backfills an image for a topic that ended up without one.
-export async function ensureTopicImage(
-  admin: SupabaseClient,
-  topicId: string,
-): Promise<{ imageUrl: string; alreadyHadImage: boolean }> {
+async function loadTopicForImaging(admin: SupabaseClient, topicId: string): Promise<{
+  topic: Record<string, unknown>;
+  knowledge: GeneratedKnowledge;
+  components: Array<{ id: string; name: string }>;
+}> {
   const { data: topic, error } = await admin
     .from("visualpedia_topics")
     .select("*")
@@ -191,9 +203,6 @@ export async function ensureTopicImage(
     .single();
   if (error || !topic) {
     throw new ApiError("Topic not found", "generation", "Loupe", 404, false);
-  }
-  if (topic.image_url) {
-    return { imageUrl: topic.image_url, alreadyHadImage: true };
   }
 
   const { data: componentRows } = await admin
@@ -229,19 +238,63 @@ export async function ensureTopicImage(
     imagePrompt: (sk.overview && sk.overview.length > 0) ? sk.overview : topic.description,
   };
 
-  const image = await generateImage(knowledge);
-  const publicUrl = await uploadTopicImage(admin, topicId, image);
+  return {
+    topic,
+    knowledge,
+    components: components.map((c) => ({ id: c.id, name: c.name })),
+  };
+}
+
+async function generateAndStoreTopicImage(
+  admin: SupabaseClient,
+  topicId: string,
+  knowledge: GeneratedKnowledge,
+  components: Array<{ id: string; name: string }>,
+  style: IllustrationStyle,
+  userId?: string | null,
+): Promise<string> {
+  const image = await generateImage(knowledge, style, userId);
+  const { publicUrl, path } = await uploadTopicImage(admin, topicId, image);
   await admin
     .from("visualpedia_topics")
-    .update({ image_url: publicUrl, image_storage_path: `${topicId}.png` })
+    .update({ image_url: publicUrl, image_storage_path: path, image_style: style })
     .eq("id", topicId);
-  await detectAndStoreHotspots(
-    admin,
-    image,
-    components.map((c) => ({ id: c.id, name: c.name })),
-  );
+  await detectAndStoreHotspots(admin, image, components, userId);
+  return publicUrl;
+}
 
-  return { imageUrl: publicUrl, alreadyHadImage: false };
+// Port of ensureTopicImage — backfills an image for a topic that ended up without one. No-ops
+// (returns the existing image) if the topic already has one; use regenerateTopicImage to force a
+// re-render (e.g. in a different style).
+export async function ensureTopicImage(
+  admin: SupabaseClient,
+  topicId: string,
+  userId?: string | null,
+): Promise<{ imageUrl: string; alreadyHadImage: boolean }> {
+  const { topic, knowledge, components } = await loadTopicForImaging(admin, topicId);
+  if (topic.image_url) {
+    return { imageUrl: topic.image_url as string, alreadyHadImage: true };
+  }
+
+  const style: IllustrationStyle = (topic.image_style as IllustrationStyle | null) ??
+    DEFAULT_ILLUSTRATION_STYLE;
+  const imageUrl = await generateAndStoreTopicImage(admin, topicId, knowledge, components, style, userId);
+  return { imageUrl, alreadyHadImage: false };
+}
+
+// Forces a fresh render of a topic's illustration in the given style, overwriting whatever image
+// (if any) it already had, and re-detecting hotspots against the new image -- a style change can
+// completely restructure the composition (e.g. "sketch"'s multi-view drawing board vs.
+// "infographic"'s single cutaway), so old bounding boxes can't be reused.
+export async function regenerateTopicImage(
+  admin: SupabaseClient,
+  topicId: string,
+  style: IllustrationStyle,
+  userId?: string | null,
+): Promise<{ imageUrl: string }> {
+  const { knowledge, components } = await loadTopicForImaging(admin, topicId);
+  const imageUrl = await generateAndStoreTopicImage(admin, topicId, knowledge, components, style, userId);
+  return { imageUrl };
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
