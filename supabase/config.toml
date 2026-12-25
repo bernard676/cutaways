@@ -248,6 +248,12 @@ otp_expiry = 3600
 # subject = "You have been invited"
 # content_path = "./supabase/templates/invite.html"
 
+# Local copy only. The live project is shared with the "bash" app, whose own link-only reset email
+# is in use there: don't paste this one over it (see Loupe docs/ACCOUNT_FLOWS.md).
+[auth.email.template.recovery]
+subject = "Reset your Loupe password"
+content_path = "./supabase/templates/recovery.html"
+
 # Uncomment to customize notification email template
 # [auth.email.notification.password_changed]
 # enabled = true
