@@ -4,6 +4,7 @@ import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { messages } from "../_shared/openai.ts";
+import { assertCleanInput } from "../_shared/contentSafety.ts";
 import { GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
 // POST { topicId: string, message: string, componentId?: string }
@@ -64,6 +65,7 @@ Deno.serve(async (req) => {
     if (message.length > 4000) {
       return jsonResponse({ error: "message is too long" }, 400);
     }
+    await assertCleanInput(message);
 
     const admin = supabaseAdmin();
 

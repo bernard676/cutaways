@@ -1,10 +1,14 @@
 import { ApiError, throwClean } from "./errors.ts";
 import { logApiUsage } from "./apiUsage.ts";
 import {
+  buildCrossSectionPrompt,
   buildInfographicPrompt,
+  type CrossSectionPlane,
   DEFAULT_ILLUSTRATION_STYLE,
+  DEFAULT_LAYER_TYPE,
   type IllustrationStyle,
   type InfographicSubject,
+  type LayerType,
 } from "./infographicPrompt.ts";
 
 // Plain fetch against OpenAI's Images API for the infographic image
@@ -22,7 +26,24 @@ export async function generateImage(
   knowledge: InfographicSubject,
   style: IllustrationStyle = DEFAULT_ILLUSTRATION_STYLE,
   userId?: string | null,
+  layer: LayerType = DEFAULT_LAYER_TYPE,
 ): Promise<GeneratedImage> {
+  return callImageAPI(buildInfographicPrompt(knowledge, style, layer), userId);
+}
+
+/// A one-off sectional render through a user-chosen cutting plane -- see `generateCrossSection`
+/// in `pipeline.ts`. Parameterized per-request rather than one of the fixed, always-rendered
+/// `IllustrationStyle`s, so it goes through the same low-level call but its own prompt template.
+export async function generateCrossSectionImage(
+  knowledge: InfographicSubject,
+  plane: CrossSectionPlane,
+  style: IllustrationStyle = DEFAULT_ILLUSTRATION_STYLE,
+  userId?: string | null,
+): Promise<GeneratedImage> {
+  return callImageAPI(buildCrossSectionPrompt(knowledge, plane, style), userId);
+}
+
+async function callImageAPI(prompt: string, userId?: string | null): Promise<GeneratedImage> {
   const key = Deno.env.get("OPENAI_API_KEY");
   if (!key) {
     throw new ApiError(
@@ -33,8 +54,6 @@ export async function generateImage(
       false,
     );
   }
-
-  const prompt = buildInfographicPrompt(knowledge, style);
 
   const res = await fetch(ENDPOINT, {
     method: "POST",

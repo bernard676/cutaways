@@ -4,6 +4,7 @@ import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { askForStructuredJSON } from "../_shared/openai.ts";
+import { assertCleanInput } from "../_shared/contentSafety.ts";
 import { ApiError, GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
 // POST { topicId: string, part: string }
@@ -14,6 +15,8 @@ import { ApiError, GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 const REPAIR_GUIDE_SCHEMA = {
   type: "object",
   properties: {
+    relevant: { type: "boolean" },
+    offTopicReason: { type: ["string", "null"] },
     title: { type: "string" },
     difficulty: { type: "string", enum: ["Easy", "Moderate", "Difficult"] },
     timeRequired: { type: "string" },
@@ -32,18 +35,40 @@ const REPAIR_GUIDE_SCHEMA = {
       },
     },
   },
-  required: ["title", "difficulty", "timeRequired", "introduction", "toolsNeeded", "steps"],
+  required: [
+    "relevant",
+    "offTopicReason",
+    "title",
+    "difficulty",
+    "timeRequired",
+    "introduction",
+    "toolsNeeded",
+    "steps",
+  ],
   additionalProperties: false,
 };
 
 const SYSTEM_PROMPT =
   "You are a precise, safety-conscious repair technician writing a guide inside Loupe, a " +
-  "visual encyclopedia app. Given a thing and the specific part the user wants to repair, write " +
-  "a clear, numbered step-by-step repair guide a careful beginner could follow. Be concrete " +
-  "(tools, fasteners, orientation) rather than generic. Flag a step's `caution` only when there " +
-  "is a real safety or damage risk (e.g. disconnecting power, handling a spring under tension); " +
-  "otherwise it must be null. If the described part or repair doesn't make sense for this topic, " +
-  "still do your best to produce a plausible general guide rather than refusing.";
+  "visual encyclopedia app. You are given ONE topic (the thing the user searched for/is " +
+  "viewing) and a free-text description of what the user wants to repair.\n\n" +
+  "STEP 1 -- relevance check (do this first, it's a hard requirement):\n" +
+  "Decide whether the described part or problem genuinely belongs to THIS topic -- a " +
+  "component, sub-assembly, or failure mode that is actually part of the topic as described, " +
+  "even if the user's wording is vague, informal, or names a part not explicitly listed. Set " +
+  "`relevant` to true whenever the request is plausibly about this topic. Set it to false ONLY " +
+  "when the request is clearly about a different, unrelated thing entirely -- e.g. the topic is " +
+  "a jet engine and the user describes fixing an iPhone screen, or the topic is a bicycle and " +
+  "the user asks about a leaking kitchen faucet. When `relevant` is false, set `offTopicReason` " +
+  "to one short, friendly sentence explaining that this doesn't look related to the current " +
+  "topic and suggesting they describe a part of it instead; leave title/introduction as a short " +
+  "placeholder and toolsNeeded/steps as empty arrays -- do NOT write a repair guide for the " +
+  "unrelated thing. When `relevant` is true, set `offTopicReason` to null.\n\n" +
+  "STEP 2 -- only if relevant is true, write the guide:\n" +
+  "Write a clear, numbered step-by-step repair guide a careful beginner could follow. Be " +
+  "concrete (tools, fasteners, orientation) rather than generic. Flag a step's `caution` only " +
+  "when there is a real safety or damage risk (e.g. disconnecting power, handling a spring " +
+  "under tension); otherwise it must be null.";
 
 // deno-lint-ignore no-explicit-any
 function buildPrompt(topic: any, part: string): string {
@@ -73,6 +98,7 @@ Deno.serve(async (req) => {
     if (part.length > 300) {
       return jsonResponse({ error: "That description is too long" }, 400);
     }
+    await assertCleanInput(part);
 
     const admin = supabaseAdmin();
     const { data: topic } = await admin
@@ -96,6 +122,15 @@ Deno.serve(async (req) => {
       userId: user.id,
     });
     if (raw == null) return jsonResponse({ error: GENERIC_ERROR_MESSAGE }, 502);
+
+    if (raw.relevant === false) {
+      const reason = typeof raw.offTopicReason === "string" && raw.offTopicReason.trim()
+        ? raw.offTopicReason.trim()
+        : `That doesn't look related to "${topic.title}". Try describing a part of it instead.`;
+      // 422 (not 400) -- this is a well-formed request the model declined on relevance
+      // grounds, not a client input error, and it should never be treated as retryable.
+      return jsonResponse({ error: reason }, 422);
+    }
 
     const steps = (Array.isArray(raw.steps) ? raw.steps : []).map(
       (s: { instruction?: unknown; caution?: unknown }, idx: number) => ({

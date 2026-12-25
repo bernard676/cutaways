@@ -5,6 +5,7 @@ import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { runGenerationPipeline } from "../_shared/pipeline.ts";
 import { DEFAULT_ILLUSTRATION_STYLE, isIllustrationStyle } from "../_shared/infographicPrompt.ts";
+import { assertCleanInput } from "../_shared/contentSafety.ts";
 import { GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
 // POST { query: string, parentContext?: string, style?: "infographic" | "sketch" }
@@ -29,6 +30,7 @@ Deno.serve(async (req) => {
     if (query.length > 200) {
       return jsonResponse({ error: "query is too long" }, 400);
     }
+    await assertCleanInput(query);
     const style = isIllustrationStyle(body.style) ? body.style : DEFAULT_ILLUSTRATION_STYLE;
 
     const admin = supabaseAdmin();

@@ -4,6 +4,7 @@ import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { runNotebookPipeline } from "../_shared/notebookPipeline.ts";
+import { assertCleanInput } from "../_shared/contentSafety.ts";
 import { GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
 // POST { notebookId: string, sourceType: "pdf"|"image"|"text", storagePath?: string,
@@ -38,6 +39,7 @@ Deno.serve(async (req) => {
       if (textContent.length > MAX_TEXT_LEN) {
         return jsonResponse({ error: "That's too much text to paste at once." }, 400);
       }
+      await assertCleanInput(textContent);
     } else {
       if (!storagePath) return jsonResponse({ error: "storagePath is required" }, 400);
       if (!storagePath.startsWith(`${user.id}/`)) {

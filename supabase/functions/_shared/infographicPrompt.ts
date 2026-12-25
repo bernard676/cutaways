@@ -30,6 +30,49 @@ export function isIllustrationStyle(value: unknown): value is IllustrationStyle 
     (ILLUSTRATION_STYLES as readonly string[]).includes(value);
 }
 
+// Orthogonal to IllustrationStyle: style is the rendering aesthetic (infographic vs sketch),
+// layer is which subsystem of the subject to depict. "exterior" is the existing default
+// cutaway -- it renders an identical prompt to today (no directive spliced in below) so every
+// already-generated image stays valid as "exterior" with no backfill needed.
+export type LayerType =
+  | "exterior"
+  | "structure"
+  | "mechanical"
+  | "electrical"
+  | "materials"
+  | "forces";
+
+export const LAYER_TYPES: readonly LayerType[] =
+  ["exterior", "structure", "mechanical", "electrical", "materials", "forces"];
+export const DEFAULT_LAYER_TYPE: LayerType = "exterior";
+
+export function isLayerType(value: unknown): value is LayerType {
+  return typeof value === "string" &&
+    (LAYER_TYPES as readonly string[]).includes(value);
+}
+
+// One short directive per non-exterior layer telling the model what subsystem to isolate and
+// what to omit. Deliberately terse and orthogonal to STYLE/ROLE/LAYOUT/CAMERA -- those still
+// fully apply (a "sketch" Mechanical layer is still an industrial-design sketch sheet, just of
+// the mechanism instead of the exterior).
+const LAYER_FOCUS_DIRECTIVES: Record<Exclude<LayerType, "exterior">, string> = {
+  structure:
+    `LAYER FOCUS -- STRUCTURE
+Isolate and depict only the load-bearing structural system: the frame, skeleton, supports, foundations, and structural connections that hold the subject together and carry its loads. Strip away decorative exterior surfaces, finishes, cladding, and non-structural components entirely -- render them as if they were never there, not as a ghost/transparent overlay. If a component plays no structural role, omit it.`,
+  mechanical:
+    `LAYER FOCUS -- MECHANICAL
+Isolate and depict only the mechanical system: moving parts, linkages, gears, motors, bearings, pistons, hinges, and any mechanism that transmits or converts motion or force. Strip away static structural shell, decorative surfaces, and non-mechanical components entirely -- render them as if they were never there, not as a ghost/transparent overlay. If a component has no mechanical function, omit it.`,
+  electrical:
+    `LAYER FOCUS -- ELECTRICAL
+Isolate and depict only the electrical system: wiring, circuits, connectors, switches, sensors, batteries/power sources, and any component that carries or controls electrical current or signal. Strip away structural, mechanical, and decorative components entirely -- render them as if they were never there, not as a ghost/transparent overlay. If a component has no electrical function, omit it.`,
+  materials:
+    `LAYER FOCUS -- MATERIALS
+Depict the same cutaway, but organize it around material composition rather than function: render each distinct zone/surface with its real material texture rendered clearly and distinctly (as in MATERIAL REALISM below), so the dominant material of every visible region is unambiguous at a glance. Favor a clean, evenly lit rendering that makes material boundaries and textures easy to read over dramatic lighting or staging.`,
+  forces:
+    `LAYER FOCUS -- FORCES / PHYSICS
+Depict the same cutaway with the governing physical forces visualized directly on it: clean vector arrows showing load paths, stress, tension/compression, or flow direction (whichever is physically relevant to this subject), overlaid on a simplified, less texturally detailed version of the structure so the force annotations read clearly against it. Arrows should be a single consistent style (solid navy or charcoal, varying only in size/thickness to indicate relative magnitude) and placed only where physically meaningful -- do not decorate the image with arrows that don't correspond to a real force or flow in this subject.`,
+};
+
 interface StyleTemplate {
   role: string;
   style: string;
@@ -496,24 +539,148 @@ const STYLE_TEMPLATES: Record<IllustrationStyle, StyleTemplate> = {
 };
 
 // ---------------------------------------------------------------------------
+// Cross-section -- parameterized by orientation + position rather than fixed like
+// "infographic"/"sketch", so most calls are one-off (the user drags a cutting plane to an
+// arbitrary position via generateCrossSection in pipeline.ts). The two default planes (each
+// orientation at position 0.5) are the exception: those ARE persisted per style, pre-rendered
+// alongside the style renders -- see renderMissingCrossSections in pipeline.ts.
+// ---------------------------------------------------------------------------
+
+export type CrossSectionOrientation = "horizontal" | "vertical";
+
+export const CROSS_SECTION_ORIENTATIONS: readonly CrossSectionOrientation[] = ["horizontal", "vertical"];
+
+/// Only infographic gets the two default cross-sections pre-rendered -- sketch's own multi-view
+/// drawing-board composition (see SKETCH_TEMPLATE) already shows the subject from several angles,
+/// so a separate sectional render adds nothing for that style. See renderMissingCrossSections in
+/// pipeline.ts.
+export const CROSS_SECTION_STYLES: readonly IllustrationStyle[] = ["infographic"];
+
+/// The fixed plane every topic gets pre-rendered at, per style x orientation -- the midpoint is
+/// the one position guaranteed to intersect something on any subject, unlike an arbitrary
+/// user-dragged position which might land outside the illustrated assembly.
+export const DEFAULT_CROSS_SECTION_POSITION = 0.5;
+
+export interface CrossSectionPlane {
+  orientation: CrossSectionOrientation;
+  /// 0-1 fraction along the cutting axis -- for "horizontal" this is top(0) to bottom(1); for
+  /// "vertical" this is left(0) to right(1).
+  position: number;
+}
+
+export function isCrossSectionOrientation(value: unknown): value is CrossSectionOrientation {
+  return value === "horizontal" || value === "vertical";
+}
+
+// ROLE/CAMERA stay shared -- "a literal slice through one exact plane" is true regardless of
+// rendering aesthetic. STYLE/GRAPHIC_DESIGN/TYPOGRAPHY/material representation come from
+// STYLE_TEMPLATES below instead, so a sketch-style section reads as the same hand-drafted sheet
+// as the sketch cutaway, and an infographic-style section reads as the same photoreal page --
+// see buildCrossSectionPrompt. This is what keeps a topic's default cross-sections visually
+// consistent with its full cutaway in the same style, rather than always defaulting to the
+// infographic look regardless of which style they belong to.
+const CROSS_SECTION_ROLE_BY_STYLE: Record<IllustrationStyle, string> = {
+  infographic:
+    `ROLE
+You are an architectural illustrator and museum exhibit designer producing a single precise engineering section (cross-section) drawing in the same museum-quality educational infographic visual language as the full cutaway series -- the kind placed alongside a cutaway in an engineering textbook or exhibit panel, not a view of the whole object, a literal slice through one exact plane.`,
+  sketch:
+    `ROLE
+You are a senior industrial designer and mechanical engineering illustrator producing a single precise engineering section (cross-section) drawing in the same hand-drafted industrial-design sketch-sheet visual language as the full cutaway series -- the kind placed alongside a cutaway in a patent filing or engineering drafting sheet, not a view of the whole object, a literal slice through one exact plane.`,
+};
+
+function buildCrossSectionLayout(plane: CrossSectionPlane): string {
+  const pct = Math.round(plane.position * 100);
+  const axis = plane.orientation === "horizontal"
+    ? `a horizontal plane ${pct}% of the way down from the top`
+    : `a vertical plane ${pct}% of the way across from the left`;
+  return `LAYOUT -- one full-canvas sectional illustration, nothing else
+Slice the subject along ${axis} and discard the near half entirely. Render only what remains: the flat cut face itself (filled with standard engineering section hatching to show solid material) plus every component the plane actually passes through or reveals immediately behind it, in correct relative position and proportion. Do not depict the object's exterior, and do not depict anything on the far side of the removed half -- this is a section view through one plane, not a cutaway of the whole object.`;
+}
+
+const CROSS_SECTION_CAMERA =
+  `CAMERA
+Orthographic section view, looking straight along the cutting plane's normal (a true elevation/plan section, not an isometric or perspective cutaway), so the cut face and everything behind it read at true, undistorted scale.`;
+
+function buildCrossSectionSubject(knowledge: InfographicSubject): string {
+  return `SUBJECT
+This is a section view through: ${knowledge.imagePrompt}`;
+}
+
+export function buildCrossSectionPrompt(
+  knowledge: InfographicSubject,
+  plane: CrossSectionPlane,
+  style: IllustrationStyle = DEFAULT_ILLUSTRATION_STYLE,
+): string {
+  const t = STYLE_TEMPLATES[style] ?? STYLE_TEMPLATES[DEFAULT_ILLUSTRATION_STYLE];
+  const role = CROSS_SECTION_ROLE_BY_STYLE[style] ?? CROSS_SECTION_ROLE_BY_STYLE[DEFAULT_ILLUSTRATION_STYLE];
+  const calloutList = knowledge.components
+    .map((c, i) => `${i + 1}. ${c.name} — ${c.does}`)
+    .join("\n");
+
+  const numberingRules =
+    `NUMBERING INTEGRITY -- this is a hard requirement
+- Unlike a full cutaway, it's expected and correct to omit components the cutting plane doesn't actually pass through or reveal -- only mark what's genuinely visible in this section.
+- Number whichever of the components below are visible in this section sequentially starting at 1, with no duplicate or repeated numbers anywhere in the image.
+- Each marker sits directly on its component, or connects to it via exactly one non-crossing leader line.
+- Do not attach a component's name or description to its marker as text -- see LABEL RULES. The list below is for your own understanding of what to render and where; none of its wording appears in the image.
+Components in the full assembly (name — description, for your understanding only -- only mark the ones actually visible in this section):
+${calloutList}`;
+
+  return `${role}
+
+${buildCrossSectionLayout(plane)}
+
+${CROSS_SECTION_CAMERA}
+
+${t.graphicDesign}
+
+${t.typography}
+
+${buildCrossSectionSubject(knowledge)}
+
+${t.buildMaterialSection(knowledge.materials)}
+
+${CALLOUT_FORMAT}
+
+${numberingRules}
+
+${CONTENT_RULES}
+
+${TEXT_RULES}
+
+Landscape composition.`;
+}
+
+// ---------------------------------------------------------------------------
 // Assembly
 // ---------------------------------------------------------------------------
 
 export function buildInfographicPrompt(
   knowledge: InfographicSubject,
   style: IllustrationStyle = DEFAULT_ILLUSTRATION_STYLE,
+  layer: LayerType = DEFAULT_LAYER_TYPE,
 ): string {
   const t = STYLE_TEMPLATES[style] ?? STYLE_TEMPLATES[DEFAULT_ILLUSTRATION_STYLE];
+  const layerFocus = layer === "exterior" ? null : LAYER_FOCUS_DIRECTIVES[layer];
 
   const calloutList = knowledge.components
     .map((c, i) => `${i + 1}. ${c.name} — ${c.does}`)
     .join("\n");
 
   const n = knowledge.components.length;
-  const numberingRules =
-    `NUMBERING INTEGRITY -- this is a hard requirement
+  // A non-exterior layer legitimately hides most components (e.g. Electrical shows only
+  // wiring), so it can't be held to "every one of the N components must appear" -- that rule
+  // stays exact for exterior (still backing today's hotspot detection) but relaxes to "only
+  // mark what's actually visible" otherwise, mirroring the cross-section prompt's numbering.
+  const numberingRules = layerFocus == null
+    ? `NUMBERING INTEGRITY -- this is a hard requirement
 - Every one of the ${n} components listed below must get a callout marker on the cutaway -- do not omit any, and do not add markers for anything not in this list.
 - Marker numbers 1 through ${n} must each appear exactly once on the cutaway, with no duplicate or repeated numbers anywhere in the image.
+- Each marker sits directly on its component, or connects to it via exactly one non-crossing leader line.
+- Do not attach the component's name or description to its marker as text -- see LABEL RULES. The list below is for your own understanding of what to render and where; none of its wording appears in the image.`
+    : `NUMBERING INTEGRITY -- this is a hard requirement
+- It's expected and correct to omit components not relevant to this layer -- only mark what's actually visible per LAYER FOCUS above.
+- Number whichever of the components below are visible sequentially starting at 1, with no duplicate or repeated numbers anywhere in the image.
 - Each marker sits directly on its component, or connects to it via exactly one non-crossing leader line.
 - Do not attach the component's name or description to its marker as text -- see LABEL RULES. The list below is for your own understanding of what to render and where; none of its wording appears in the image.`;
 
@@ -531,7 +698,7 @@ ${t.typography}
 
 ${t.buildSubject(knowledge)}
 
-${t.buildMaterialSection(knowledge.materials)}
+${layerFocus == null ? "" : `${layerFocus}\n\n`}${t.buildMaterialSection(knowledge.materials)}
 
 ${CALLOUT_FORMAT}
 
