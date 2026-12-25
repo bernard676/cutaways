@@ -41,3 +41,17 @@ export async function uniqueSlug(
   }
   return `${normalized}-${Date.now()}`;
 }
+
+// Two searches with the same key get the same topic if one is still being made. Case, spacing and
+// punctuation don't make a search different; non-Latin text has no slug, so it is compared as typed.
+// Hashed because a parent context can be longer than a database index allows.
+export async function generationKey(
+  query: string,
+  parentContext: string | null,
+  style: string,
+): Promise<string> {
+  const same = (text: string) => makeSlug(text) || text.trim().toLowerCase();
+  const text = JSON.stringify([style, same(query), parentContext ? same(parentContext) : ""]);
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return "generate:" + [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}

@@ -3,15 +3,16 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
-import { runGenerationPipeline } from "../_shared/pipeline.ts";
+import { runJobs } from "../_shared/jobs.ts";
+import { generationKey } from "../_shared/slug.ts";
 import { DEFAULT_ILLUSTRATION_STYLE, isIllustrationStyle } from "../_shared/infographicPrompt.ts";
 import { assertCleanInput } from "../_shared/contentSafety.ts";
 import { GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
 // POST { query: string, parentContext?: string, style?: "infographic" | "sketch" }
-// Inserts a visualpedia_generations row, returns { generationId } immediately (202), then runs
-// the knowledge -> components -> image -> hotspots pipeline in the background. The client polls
-// the generations row (GET via PostgREST, RLS select_own) mapping status -> progress.
+// Queues the topic (or joins an identical search already being made), returns { generationId }
+// immediately (202), then works on the queue in the background -- see `_shared/jobs.ts`. The client
+// polls the visualpedia_generations row (RLS select_own) mapping status -> progress.
 
 Deno.serve(async (req) => {
   const pre = handleOptions(req);
@@ -34,29 +35,20 @@ Deno.serve(async (req) => {
     const style = isIllustrationStyle(body.style) ? body.style : DEFAULT_ILLUSTRATION_STYLE;
 
     const admin = supabaseAdmin();
-    const { data: generation, error } = await admin
-      .from("visualpedia_generations")
-      .insert({ query, created_by: user.id, status: "understanding", style })
-      .select("id")
-      .single();
-    if (error || !generation) {
-      console.error("generate: could not create generations row", error?.message);
+    const { data: generationId, error } = await admin.rpc("visualpedia_enqueue_generation", {
+      p_user: user.id,
+      p_query: query,
+      p_parent: parentContext,
+      p_style: style,
+      p_key: await generationKey(query, parentContext, style),
+    });
+    if (error || !generationId) {
+      console.error("generate: could not queue the topic", error?.message);
       return jsonResponse({ error: GENERIC_ERROR_MESSAGE }, 500);
     }
 
-    const generationId = generation.id as string;
-
     // Keep the worker alive past the response.
-    EdgeRuntime.waitUntil(
-      runGenerationPipeline({
-        admin,
-        generationId,
-        userId: user.id,
-        query,
-        parentContext,
-        style,
-      }),
-    );
+    EdgeRuntime.waitUntil(runJobs(admin));
 
     return jsonResponse({ generationId }, 202);
   } catch (err) {

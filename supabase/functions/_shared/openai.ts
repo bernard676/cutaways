@@ -44,6 +44,8 @@ async function callResponses(
       "content-type": "application/json",
     },
     body: JSON.stringify(payload),
+    // A hung request must end before the Edge worker does (150 s), so the job can be retried.
+    signal: AbortSignal.timeout(60_000),
   });
 
   if (!res.ok) {

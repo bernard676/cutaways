@@ -3,13 +3,14 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
-import { ensureTopicImage } from "../_shared/pipeline.ts";
+import { ensureTopicImage } from "../_shared/jobs.ts";
 import { ApiError, GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
 // POST { topicId: string }
-// Backfills an infographic for a topic that has none (a generation that died after the topic
-// row but before the image). No-ops if the topic already has an image. Any authenticated user
-// may trigger this — matches the pre-hardening client behaviour.
+// → 200 { imageUrl, alreadyHadImage, pending }
+// Queues whichever pictures the topic is missing. Waits only for the main illustration; `pending` is
+// how many others are still being drawn, for the client to pick up later. Any authenticated user may
+// trigger this — matches the pre-hardening client behaviour.
 
 Deno.serve(async (req) => {
   const pre = handleOptions(req);

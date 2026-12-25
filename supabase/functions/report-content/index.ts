@@ -23,7 +23,7 @@ Deno.serve(async (req) => {
 
   try {
     const user = await requireUser(req);
-    await enforce(user.id, "report", { perHour: 20, perDay: 60 });
+    await enforce(user.id, "report", { perHour: 20, perDay: 60, spends: false });
 
     const body = await req.json().catch(() => ({}));
     const topicId = typeof body.topicId === "string" ? body.topicId : "";

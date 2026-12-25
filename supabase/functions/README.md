@@ -10,7 +10,7 @@ been removed, not just as a fallback.
 - **Runtime:** Deno (Supabase Edge Functions).
 - **DB access:** service role (`_shared/supabaseAdmin.ts`) — bypasses RLS. All knowledge-graph
   writes go through this; the client has no INSERT/UPDATE policies on those tables.
-- **Auth:** every function is deployed with `verify_jwt = true`. `_shared/auth.ts:requireUser`
+- **Auth:** every function except `run-jobs` is deployed with `verify_jwt = true`. `_shared/auth.ts:requireUser`
   additionally resolves the concrete user id.
 - **Project ref:** `llcdfbugfgvpbnebejlh` · base URL
   `https://llcdfbugfgvpbnebejlh.supabase.co/functions/v1/<name>`
@@ -31,15 +31,16 @@ All are `POST`, JSON in / JSON out. On failure: `{ "error": string }` with a 4xx
 POST { query: string (≤200 chars), parentContext?: string }
 → 202 { generationId: string }
 ```
-Inserts a `visualpedia_generations` row (`status: understanding`) and returns immediately, then
-runs the pipeline in `EdgeRuntime.waitUntil`:
+Inserts a `visualpedia_generations` row attached to a job, returns immediately, then works on the
+queue in `EdgeRuntime.waitUntil`. If the same search is already being made, the row joins that job.
 
-1. `knowledge` — OpenAI forced tool call, schema `_shared/knowledge.ts:KNOWLEDGE_JSON_SCHEMA`
-2. `components` — insert topic + components + relationships (service role, `created_by = user`)
-3. `image` — OpenAI infographic (`_shared/infographicPrompt.ts`) → upload to
-   `visualpedia-topic-images/{topicId}.png` → set `image_url` / `image_storage_path`
-4. hotspot detection — OpenAI vision → `visualpedia_components.metadata.bbox`
-5. `finalizing` → `complete` (with `topic_id`), or `failed` (with `error`)
+1. `knowledge` — OpenAI forced tool call, schema `_shared/knowledge.ts:KNOWLEDGE_JSON_SCHEMA`; insert
+   topic + components + relationships (service role, `created_by = user`)
+2. `image` — OpenAI infographic (`_shared/infographicPrompt.ts`) → upload to
+   `visualpedia-topic-images/{topicId}/{uuid}.webp` → set `image_url` / `image_storage_path`
+3. `hotspots` — OpenAI vision → `visualpedia_components.metadata.bbox`; then `complete` (with
+   `topic_id`), or `failed` (with `error`)
+4. the missing style and cross-sections, each its own low-priority job
 
 The client polls the `visualpedia_generations` row (RLS `select_own`) and maps `status` to its
 progress UI. Rate limit: **10/hour, 40/day** per user.
@@ -47,10 +48,19 @@ progress UI. Rate limit: **10/hour, 40/day** per user.
 ### `ensure-topic-image` — backfill a missing infographic
 ```
 POST { topicId: string }
-→ 200 { imageUrl: string, alreadyHadImage: bool }
+→ 200 { imageUrl: string, alreadyHadImage: bool, pending: number }
 ```
-No-ops if the topic already has an image. Any authenticated user may call it (matches the old
+Queues the pictures the topic is missing and waits only for the main one. `pending` = others still
+being drawn. Any authenticated user may call it (matches the old
 client behaviour). Rate limit: **10/hour, 40/day**.
+
+### `run-jobs` — start a queue worker
+```
+POST (header x-runner-secret)
+→ 202
+```
+Called by `pg_cron` and by workers handing over, never by the app. Deployed with `verify_jwt = false`;
+it checks the secret in `visualpedia_app_config`, which allows this and nothing else.
 
 ### `chat` — tutor chat about a topic
 ```
@@ -148,7 +158,7 @@ inside the wall-clock budget and avoids bursting OpenAI) by reusing `_shared/ope
 generateImage` / `_shared/infographicPrompt.ts:buildInfographicPrompt` **verbatim** — the exact
 same cutaway template `generate` uses for topics, just fed an OpenAI-derived spec instead of a
 topic-generation result. Uploads to `visualpedia-notebook-illustrations/{userId}/{itemId}/
-{illustrationId}.png`. Rate limit: **6/hour, 20/day** (image generation is the most expensive
+{illustrationId}.webp`. Rate limit: **6/hour, 20/day** (image generation is the most expensive
 op in the app — see `Loupe/docs/PRICING.md`).
 
 ---
@@ -160,7 +170,7 @@ op in the app — see `Loupe/docs/PRICING.md`).
 | `cors.ts` | permissive CORS + `jsonResponse` helper | — |
 | `supabaseAdmin.ts` | service-role client factory + bucket constant | — |
 | `auth.ts` | `requireUser(req)` → `{id, email}` or 401; `HttpError` | — |
-| `rateLimit.ts` | `enforce(userId, bucket, {perHour, perDay})` via `visualpedia_rate_limit_hit()` | — |
+| `rateLimit.ts` | `enforce(userId, bucket, {perHour, perDay})` via `visualpedia_rate_limit_hit()`, plus the app-wide daily budget | — |
 | `errors.ts` | `ApiError`, `throwClean`, `GENERIC_ERROR_MESSAGE` | `Loupe AI/AIError.swift` |
 | `openai.ts` | Responses API client (`messages`, `askForStructuredJSON`) + `visionAskJSON` + `extractJSON` | `AnthropicClient.swift` / `VisionClient.swift` |
 | `openaiImage.ts` | `generateImage(knowledge)` — Images API | `GeminiClient.swift` |
@@ -168,7 +178,9 @@ op in the app — see `Loupe/docs/PRICING.md`).
 | `infographicPrompt.ts` | `buildInfographicPrompt(knowledge)` | `InfographicPrompt.swift` |
 | `hotspots.ts` | `detectHotspots`, `clampBox` | `HotspotDetector.swift` |
 | `slug.ts` | `makeSlug`, `uniqueSlug` | `Slug.swift` + `GenerationPipeline.uniqueSlug` |
-| `pipeline.ts` | `runGenerationPipeline`, `ensureTopicImage` | `Services/GenerationPipeline.swift` |
+| `jobs.ts` | the queue worker: `runJobs`, `ensureTopicImage` | — |
+| `imageSlots.ts` | `waitForImageSlot` for image requests outside the queue | — |
+| `pipeline.ts` | building blocks of a topic: save knowledge, draw, locate parts | `Services/GenerationPipeline.swift` |
 | `learningMaterial.ts` | `LEARNING_MATERIAL_JSON_SCHEMA`, `generateLearningMaterial` | `Models/Notebook.swift` |
 | `notebookPipeline.ts` | `runNotebookPipeline` (extract → structure → complete/failed) | `Services/NotebookUploadPipeline.swift` |
 | `illustrationSpec.ts` | `generateIllustrationSpecs` — "what can be illustrated here?" | — (net-new, no client-side equivalent) |
@@ -221,11 +233,34 @@ Via the Supabase MCP (`deploy_edge_function`) or the CLI:
 
 ```bash
 supabase functions deploy generate ensure-topic-image chat identify delete-account report-content \
-  process-notebook-upload explain generate-notebook-illustration \
+  process-notebook-upload explain generate-notebook-illustration ensure-topic-layer \
+  generate-cross-section generate-repair-guide regenerate-topic-image run-jobs \
   --project-ref llcdfbugfgvpbnebejlh
 ```
 
-Keep `verify_jwt` on for all of them.
+Keep `verify_jwt` on for all of them except `run-jobs` (set in `config.toml`).
+
+### Putting the job queue live
+
+Order matters: the functions call the database functions, so the migrations go first. They only add
+things, and the old functions keep working on top of them.
+
+1. Check that earlier migrations match the live history (`supabase migration list`); four were renamed.
+2. Apply `20261224210000_job_queue.sql`, then `20261224210100_job_queue_cron.sql`.
+3. Set the limits: `update visualpedia_app_config set images_per_minute = <OpenAI's limit>,
+   daily_budget_usd = <your limit>;`. The defaults are 20 and $25. A new topic costs about $0.20.
+4. Check the topic images bucket allows `image/webp` (Dashboard → Storage), then deploy every function,
+   because all of them share `_shared/`.
+5. Make one new topic and watch `select kind, step, status, attempts, error from visualpedia_jobs`.
+
+## Tests
+
+`supabase/tests/jobs.test.ts` runs the real migrations in an in-process Postgres and the real worker
+code against a fake OpenAI, including 100 people at once. Needs Deno, no Supabase account and no cost:
+
+```bash
+deno test -A --no-check --no-lock --node-modules-dir=none supabase/tests/jobs.test.ts
+```
 
 ## Local dev
 

@@ -1,5 +1,6 @@
 import { ApiError, throwClean } from "./errors.ts";
 import { logApiUsage } from "./apiUsage.ts";
+import { waitForImageSlot } from "./imageSlots.ts";
 import {
   buildCrossSectionPrompt,
   buildInfographicPrompt,
@@ -27,8 +28,9 @@ export async function generateImage(
   style: IllustrationStyle = DEFAULT_ILLUSTRATION_STYLE,
   userId?: string | null,
   layer: LayerType = DEFAULT_LAYER_TYPE,
+  slotHeld = false,
 ): Promise<GeneratedImage> {
-  return callImageAPI(buildInfographicPrompt(knowledge, style, layer), userId);
+  return callImageAPI(buildInfographicPrompt(knowledge, style, layer), userId, slotHeld);
 }
 
 /// A one-off sectional render through a user-chosen cutting plane -- see `generateCrossSection`
@@ -39,11 +41,18 @@ export async function generateCrossSectionImage(
   plane: CrossSectionPlane,
   style: IllustrationStyle = DEFAULT_ILLUSTRATION_STYLE,
   userId?: string | null,
+  slotHeld = false,
 ): Promise<GeneratedImage> {
-  return callImageAPI(buildCrossSectionPrompt(knowledge, plane, style), userId);
+  return callImageAPI(buildCrossSectionPrompt(knowledge, plane, style), userId, slotHeld);
 }
 
-async function callImageAPI(prompt: string, userId?: string | null): Promise<GeneratedImage> {
+// `slotHeld`: the job queue already took this request's image slot. Everyone else waits for one here,
+// so all image requests together stay under the provider's per-minute limit.
+async function callImageAPI(
+  prompt: string,
+  userId: string | null | undefined,
+  slotHeld: boolean,
+): Promise<GeneratedImage> {
   const key = Deno.env.get("OPENAI_API_KEY");
   if (!key) {
     throw new ApiError(
@@ -54,6 +63,8 @@ async function callImageAPI(prompt: string, userId?: string | null): Promise<Gen
       false,
     );
   }
+
+  if (!slotHeld) await waitForImageSlot();
 
   const res = await fetch(ENDPOINT, {
     method: "POST",
@@ -70,7 +81,11 @@ async function callImageAPI(prompt: string, userId?: string | null): Promise<Gen
       // cost, scale steeply with quality tier).
       quality: "medium",
       background: "opaque",
+      // WebP is a fraction of the size of the default PNG (about 2 MB each).
+      output_format: "webp",
+      output_compression: 85,
     }),
+    signal: AbortSignal.timeout(65_000),
   });
 
   if (!res.ok) {
@@ -107,7 +122,7 @@ async function callImageAPI(prompt: string, userId?: string | null): Promise<Gen
     });
   }
 
-  return { bytes: base64ToBytes(b64), contentType: "image/png" };
+  return { bytes: base64ToBytes(b64), contentType: "image/webp" };
 }
 
 function base64ToBytes(b64: string): Uint8Array {

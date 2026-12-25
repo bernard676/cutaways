@@ -39,7 +39,7 @@ export async function runNotebookIllustrationPipeline(opts: {
     try {
       await setStatus(admin, illustrationId, "generating");
       const image = await generateImage(spec, style, userId);
-      const path = `${userId}/${itemId}/${illustrationId}.png`;
+      const path = `${userId}/${itemId}/${illustrationId}.webp`;
       const { error: uploadError } = await admin.storage
         .from(NOTEBOOK_ILLUSTRATIONS_BUCKET)
         .upload(path, image.bytes, { contentType: image.contentType, upsert: true });

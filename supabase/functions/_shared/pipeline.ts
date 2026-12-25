@@ -22,47 +22,28 @@ import { detectHotspots } from "./hotspots.ts";
 import { uniqueSlug } from "./slug.ts";
 import { ApiError } from "./errors.ts";
 
-// Port of Loupe's Services/GenerationPipeline.swift runGeneration() + ensureTopicImage().
-// Runs the whole knowledge -> image pipeline server-side using the service role.
+// The building blocks of a topic: saving its knowledge, drawing its pictures and locating its parts.
+// `jobs.ts` runs them in order through the queue.
 
-type GenerationStatus =
-  | "understanding"
-  | "knowledge"
-  | "components"
-  | "image"
-  | "finalizing"
-  | "complete"
-  | "failed";
-
-async function setStatus(
-  admin: SupabaseClient,
-  generationId: string,
-  status: GenerationStatus,
-  extra: Record<string, unknown> = {},
-) {
-  const { error } = await admin
-    .from("visualpedia_generations")
-    .update({ status, ...extra })
-    .eq("id", generationId);
-  if (error) {
-    console.warn("generation: status update failed", { generationId, status, error: error.message });
-  }
-}
-
-// Each render gets its own object (`{topicId}/{uuid}.png`) instead of overwriting a single
+// Each render gets its own object (`{topicId}/{uuid}.webp`) instead of overwriting a single
 // `{topicId}.png` -- a regenerate used to silently replace the previous render in place, so its
 // public URL never changed and clients had no way to tell a new image had landed (and no way to
 // keep showing the old one). Old renders are simply left in storage; nothing reads them by a
 // guessed path anymore, only via the URL the DB row (or a client that cached it) points at.
-async function uploadTopicImage(
+export async function uploadTopicImage(
   admin: SupabaseClient,
   topicId: string,
   image: GeneratedImage,
 ): Promise<{ publicUrl: string; path: string }> {
-  const path = `${topicId}/${crypto.randomUUID()}.png`;
+  const ext = image.contentType === "image/webp" ? "webp" : "png";
+  const path = `${topicId}/${crypto.randomUUID()}.${ext}`;
   const { error } = await admin.storage
     .from(TOPIC_IMAGES_BUCKET)
-    .upload(path, image.bytes, { contentType: image.contentType, upsert: false });
+    .upload(path, image.bytes, {
+      contentType: image.contentType,
+      upsert: false,
+      cacheControl: "31536000", // a path is never reused, so phones may keep it
+    });
   if (error) throw error;
   const publicUrl = admin.storage.from(TOPIC_IMAGES_BUCKET).getPublicUrl(path).data.publicUrl;
   return { publicUrl, path };
@@ -74,36 +55,6 @@ interface StyleImageEntry {
 }
 type StyleImages = Partial<Record<IllustrationStyle, StyleImageEntry>>;
 
-// Advisory lock (a claim timestamp, not a plain boolean) guarding the "render whichever styles
-// are missing" loop below -- without it, a client opening a topic right after generation
-// completes could race the pipeline's own background render of the same missing style and pay
-// for the same image twice. A stale claim (older than the TTL) is treated as abandoned rather
-// than honored forever, in case the process that took it died mid-render.
-const STYLE_RENDER_CLAIM_TTL_MS = 2 * 60 * 1000;
-
-async function claimStyleRendering(admin: SupabaseClient, topicId: string): Promise<boolean> {
-  const staleBefore = new Date(Date.now() - STYLE_RENDER_CLAIM_TTL_MS).toISOString();
-  const { data, error } = await admin
-    .from("visualpedia_topics")
-    .update({ style_render_claimed_at: new Date().toISOString() })
-    .eq("id", topicId)
-    .or(`style_render_claimed_at.is.null,style_render_claimed_at.lt.${staleBefore}`)
-    .select("id");
-  if (error) {
-    console.warn("generation: style-render claim failed", { topicId, error: error.message });
-    return false;
-  }
-  return (data?.length ?? 0) > 0;
-}
-
-async function releaseStyleRendering(admin: SupabaseClient, topicId: string) {
-  const { error } = await admin
-    .from("visualpedia_topics")
-    .update({ style_render_claimed_at: null })
-    .eq("id", topicId);
-  if (error) console.warn("generation: style-render release failed", { topicId, error: error.message });
-}
-
 interface LayerImageEntry {
   url: string;
   storagePath: string;
@@ -114,16 +65,15 @@ interface CrossSectionImageEntry {
   url: string;
   storagePath: string;
 }
-// [style][orientation] -- the two default planes (position 0.5) pre-rendered for each style, so
-// they can sit in the client's carousel unconditionally. Distinct from the arbitrary-position,
-// unpersisted render a user gets from dragging the cross-section picker (generateCrossSection
-// below), which never touches this.
-type CrossSectionImages = Partial<Record<IllustrationStyle, Partial<Record<CrossSectionOrientation, CrossSectionImageEntry>>>>;
+// [style][orientation] -- the two default planes (position 0.5) every eligible style gets, so they
+// can sit in the client's carousel. Distinct from the arbitrary-position render of
+// generateCrossSection below, which is never saved on the topic.
+type CrossSectionImages = Partial<
+  Record<IllustrationStyle, Partial<Record<CrossSectionOrientation, StyleImageEntry>>>
+>;
 
-// Same compare-and-swap advisory-lock shape as claimStyleRendering/releaseStyleRendering, but
-// against its own column -- a layer render (lazy, on first tap) and a style backfill can
-// legitimately race on the same topic, and each axis's claim only needs to serialize renders
-// within itself.
+// Advisory lock (a claim timestamp, not a plain boolean) so two people asking for the same layer
+// don't both pay for it. A claim older than the TTL is treated as abandoned.
 const LAYER_RENDER_CLAIM_TTL_MS = 2 * 60 * 1000;
 
 async function claimLayerRendering(admin: SupabaseClient, topicId: string): Promise<boolean> {
@@ -149,118 +99,66 @@ async function releaseLayerRendering(admin: SupabaseClient, topicId: string) {
   if (error) console.warn("generation: layer-render release failed", { topicId, error: error.message });
 }
 
-// Same compare-and-swap advisory-lock shape again, against its own column -- a cross-section
-// backfill can legitimately race either the style or layer renders on the same topic.
-const CROSS_SECTION_RENDER_CLAIM_TTL_MS = 2 * 60 * 1000;
-
-async function claimCrossSectionRendering(admin: SupabaseClient, topicId: string): Promise<boolean> {
-  const staleBefore = new Date(Date.now() - CROSS_SECTION_RENDER_CLAIM_TTL_MS).toISOString();
-  const { data, error } = await admin
-    .from("visualpedia_topics")
-    .update({ cross_section_render_claimed_at: new Date().toISOString() })
-    .eq("id", topicId)
-    .or(`cross_section_render_claimed_at.is.null,cross_section_render_claimed_at.lt.${staleBefore}`)
-    .select("id");
-  if (error) {
-    console.warn("generation: cross-section-render claim failed", { topicId, error: error.message });
-    return false;
-  }
-  return (data?.length ?? 0) > 0;
-}
-
-async function releaseCrossSectionRendering(admin: SupabaseClient, topicId: string) {
-  const { error } = await admin
-    .from("visualpedia_topics")
-    .update({ cross_section_render_claimed_at: null })
-    .eq("id", topicId);
-  if (error) {
-    console.warn("generation: cross-section-render release failed", { topicId, error: error.message });
-  }
-}
-
-// Renders every style not yet present in `existingStyleImages`, best-effort (one style's
-// failure doesn't stop the others), skipping entirely if another invocation already holds the
-// claim. Never touches hotspots -- those stay tied to the primary/displayed composition, and a
-// style change (e.g. sketch's multi-view drawing board vs. infographic's single cutaway) would
-// misplace them, see `isViewingLatestImage` on the client.
-async function renderMissingStyles(
-  admin: SupabaseClient,
-  topicId: string,
-  knowledge: GeneratedKnowledge,
-  components: Array<{ id: string; name: string }>,
-  existingStyleImages: StyleImages,
+// Pictures a finished topic should have but doesn't, as job variants ("style:sketch",
+// "section:infographic:horizontal"). The queue draws them when there is room.
+export function missingPictures(
   primaryStyle: IllustrationStyle,
-  userId?: string | null,
-): Promise<void> {
-  const missing = ILLUSTRATION_STYLES.filter((s) => s !== primaryStyle && !existingStyleImages[s]);
-  if (missing.length === 0) return;
-  if (!(await claimStyleRendering(admin, topicId))) return;
-  try {
-    let styleImages = existingStyleImages;
-    for (const style of missing) {
-      try {
-        const result = await generateAndStoreTopicImage(admin, topicId, knowledge, components, style, userId, {
-          isPrimary: false,
-          existingStyleImages: styleImages,
-        });
-        styleImages = result.styleImages;
-      } catch (err) {
-        console.warn("generation: secondary style render failed", { topicId, style, error: String(err) });
-      }
-    }
-  } finally {
-    await releaseStyleRendering(admin, topicId);
-  }
+  styleImages: StyleImages,
+  crossSectionImages: CrossSectionImages,
+): string[] {
+  const styles = ILLUSTRATION_STYLES.filter((s) => s !== primaryStyle && !styleImages[s])
+    .map((s) => `style:${s}`);
+  const sections = CROSS_SECTION_STYLES.flatMap((s) =>
+    CROSS_SECTION_ORIENTATIONS.filter((o) => !crossSectionImages[s]?.[o]).map((o) => `section:${s}:${o}`)
+  );
+  return [...styles, ...sections];
 }
 
-// Renders whichever [style][orientation] default cross-sections are missing, best-effort (one
-// plane's failure doesn't stop the others), skipping entirely if another invocation already
-// holds the claim. Mirrors renderMissingStyles -- same shape, own lock column, own storage key.
-async function renderMissingCrossSections(
+export async function addTopicPicture(
   admin: SupabaseClient,
   topicId: string,
-  knowledge: GeneratedKnowledge,
-  existingCrossSectionImages: CrossSectionImages,
-  styles: readonly IllustrationStyle[],
-  userId?: string | null,
-): Promise<void> {
-  const missing: Array<{ style: IllustrationStyle; orientation: CrossSectionOrientation }> = [];
-  for (const style of styles) {
-    for (const orientation of CROSS_SECTION_ORIENTATIONS) {
-      if (!existingCrossSectionImages[style]?.[orientation]) missing.push({ style, orientation });
-    }
+  image: GeneratedImage,
+  opts: { style: IllustrationStyle; orientation?: CrossSectionOrientation; primary?: boolean },
+): Promise<string> {
+  const { publicUrl, path } = await uploadTopicImage(admin, topicId, image);
+  const { error } = await admin.rpc("visualpedia_add_topic_picture", {
+    p_topic: topicId,
+    p_style: opts.style,
+    p_orientation: opts.orientation ?? null,
+    p_url: publicUrl,
+    p_path: path,
+    p_primary: opts.primary ?? false,
+  });
+  if (error) throw error;
+  return publicUrl;
+}
+
+// Draws one job variant and saves it on the topic.
+export async function drawVariant(
+  admin: SupabaseClient,
+  topicId: string,
+  variant: string,
+  userId: string | null | undefined,
+): Promise<GeneratedImage> {
+  const { topic, knowledge } = await loadTopicForImaging(admin, topicId);
+  const [type, name, orientation] = variant.split(":");
+  const style = (type === "main" ? topic.image_style ?? DEFAULT_ILLUSTRATION_STYLE : name) as IllustrationStyle;
+  if (type === "section") {
+    const plane = {
+      orientation: orientation as CrossSectionOrientation,
+      position: DEFAULT_CROSS_SECTION_POSITION,
+    };
+    const image = await generateCrossSectionImage(knowledge, plane, style, userId, true);
+    await addTopicPicture(admin, topicId, image, { style, orientation: plane.orientation });
+    return image;
   }
-  if (missing.length === 0) return;
-  if (!(await claimCrossSectionRendering(admin, topicId))) return;
-  try {
-    let crossSectionImages = existingCrossSectionImages;
-    for (const { style, orientation } of missing) {
-      try {
-        const plane: CrossSectionPlane = { orientation, position: DEFAULT_CROSS_SECTION_POSITION };
-        const image = await generateCrossSectionImage(knowledge, plane, style, userId);
-        const { publicUrl, path } = await uploadTopicImage(admin, topicId, image);
-        crossSectionImages = {
-          ...crossSectionImages,
-          [style]: { ...crossSectionImages[style], [orientation]: { url: publicUrl, storagePath: path } },
-        };
-        const { error } = await admin
-          .from("visualpedia_topics")
-          .update({ cross_section_images: crossSectionImages })
-          .eq("id", topicId);
-        if (error) {
-          console.warn("generation: cross-section image store failed", { topicId, style, orientation, error: error.message });
-        }
-      } catch (err) {
-        console.warn("generation: default cross-section render failed", { topicId, style, orientation, error: String(err) });
-      }
-    }
-  } finally {
-    await releaseCrossSectionRendering(admin, topicId);
-  }
+  const image = await generateImage(knowledge, style, userId, DEFAULT_LAYER_TYPE, true);
+  await addTopicPicture(admin, topicId, image, { style, primary: type === "main" });
+  return image;
 }
 
 // Best-effort — a failure is a no-op + a warning log.
-async function detectAndStoreHotspots(
+export async function detectAndStoreHotspots(
   admin: SupabaseClient,
   image: GeneratedImage,
   components: Array<{ id: string; name: string }>,
@@ -285,17 +183,23 @@ async function detectAndStoreHotspots(
   }
 }
 
-async function persistKnowledge(
+// `topicId` is the job's own id: a job that restarts halfway replaces its partial topic instead of
+// leaving a duplicate behind.
+export async function persistKnowledge(
   admin: SupabaseClient,
+  topicId: string,
   knowledge: GeneratedKnowledge,
-  userId: string,
+  userId: string | null,
   style: IllustrationStyle,
-): Promise<{ topicId: string; components: Array<{ id: string; name: string }> }> {
+): Promise<void> {
+  const { error: clearErr } = await admin.from("visualpedia_topics").delete().eq("id", topicId);
+  if (clearErr) throw clearErr;
   const slug = await uniqueSlug(admin, knowledge.slug || knowledge.title);
 
-  const { data: topic, error: topicErr } = await admin
+  const { error: topicErr } = await admin
     .from("visualpedia_topics")
     .insert({
+      id: topicId,
       slug,
       title: knowledge.title,
       description: knowledge.description,
@@ -303,15 +207,12 @@ async function persistKnowledge(
       structured_knowledge: structuredKnowledge(knowledge),
       created_by: userId,
       image_style: style,
-    })
-    .select("id")
-    .single();
-  if (topicErr || !topic) {
-    throw new ApiError("Failed to create topic", "generation", "Loupe", 0, false);
+    });
+  if (topicErr) {
+    console.error("generation: topic insert failed", topicErr.message);
+    throw new ApiError("Failed to create topic", "generation", "Loupe", 0, true);
   }
-  const topicId = topic.id as string;
 
-  let components: Array<{ id: string; name: string }> = [];
   if (knowledge.components.length > 0) {
     const rows = knowledge.components.map((c, idx) => ({
       topic_id: topicId,
@@ -327,7 +228,7 @@ async function persistKnowledge(
       .insert(rows)
       .select("id, name");
     if (compErr || !created) throw compErr ?? new Error("component insert failed");
-    components = created as Array<{ id: string; name: string }>;
+    const components = created as Array<{ id: string; name: string }>;
 
     const nameToId = new Map(components.map((c) => [c.name, c.id]));
     const relRows = knowledge.relationships
@@ -351,59 +252,9 @@ async function persistKnowledge(
       if (relErr) throw relErr;
     }
   }
-
-  return { topicId, components };
 }
 
-// The full async pipeline. Runs in EdgeRuntime.waitUntil after the 202 response.
-export async function runGenerationPipeline(opts: {
-  admin: SupabaseClient;
-  generationId: string;
-  userId: string;
-  query: string;
-  parentContext?: string | null;
-  style?: IllustrationStyle;
-}): Promise<void> {
-  const { admin, generationId, userId, query, parentContext, style = DEFAULT_ILLUSTRATION_STYLE } = opts;
-  try {
-    await setStatus(admin, generationId, "knowledge");
-    const knowledge = await generateKnowledge(query, parentContext, userId);
-
-    await setStatus(admin, generationId, "components");
-    const { topicId, components } = await persistKnowledge(admin, knowledge, userId, style);
-
-    await setStatus(admin, generationId, "image");
-    const image = await generateImage(knowledge, style, userId);
-    const { publicUrl, path } = await uploadTopicImage(admin, topicId, image);
-    const styleImages: StyleImages = { [style]: { url: publicUrl, storagePath: path } };
-    await admin
-      .from("visualpedia_topics")
-      .update({ image_url: publicUrl, image_storage_path: path, style_images: styleImages })
-      .eq("id", topicId);
-
-    await detectAndStoreHotspots(admin, image, components, userId);
-
-    await setStatus(admin, generationId, "finalizing");
-    await setStatus(admin, generationId, "complete", { topic_id: topicId });
-
-    // The client's poll loop already returned above (status is "complete") -- keep rendering
-    // every other style now, still inside this same waitUntil'd invocation so the edge runtime
-    // doesn't tear the isolate down mid-render.
-    await renderMissingStyles(admin, topicId, knowledge, components, styleImages, style, userId);
-
-    // Then the default cross-sections, but only for styles in CROSS_SECTION_STYLES (infographic) --
-    // sketch's own multi-view composition already shows multiple angles, so it skips this.
-    await renderMissingCrossSections(admin, topicId, knowledge, {}, CROSS_SECTION_STYLES, userId);
-  } catch (err) {
-    console.error("generation: pipeline failed", String(err));
-    const message = err instanceof ApiError
-      ? err.message
-      : (err instanceof Error ? err.message : "Generation failed");
-    await setStatus(admin, generationId, "failed", { error: message });
-  }
-}
-
-async function loadTopicForImaging(admin: SupabaseClient, topicId: string): Promise<{
+export async function loadTopicForImaging(admin: SupabaseClient, topicId: string): Promise<{
   topic: Record<string, unknown>;
   knowledge: GeneratedKnowledge;
   components: Array<{ id: string; name: string }>;
@@ -457,69 +308,6 @@ async function loadTopicForImaging(admin: SupabaseClient, topicId: string): Prom
   };
 }
 
-async function generateAndStoreTopicImage(
-  admin: SupabaseClient,
-  topicId: string,
-  knowledge: GeneratedKnowledge,
-  components: Array<{ id: string; name: string }>,
-  style: IllustrationStyle,
-  userId: string | null | undefined,
-  opts: { isPrimary: boolean; existingStyleImages: StyleImages },
-): Promise<{ url: string; styleImages: StyleImages }> {
-  const image = await generateImage(knowledge, style, userId);
-  const { publicUrl, path } = await uploadTopicImage(admin, topicId, image);
-  const styleImages: StyleImages = {
-    ...opts.existingStyleImages,
-    [style]: { url: publicUrl, storagePath: path },
-  };
-  const update: Record<string, unknown> = { style_images: styleImages };
-  if (opts.isPrimary) {
-    update.image_url = publicUrl;
-    update.image_storage_path = path;
-    update.image_style = style;
-  }
-  await admin.from("visualpedia_topics").update(update).eq("id", topicId);
-  // A style change can completely restructure the composition (e.g. "sketch"'s multi-view
-  // drawing board vs. "infographic"'s single cutaway), so hotspots only ever track the primary/
-  // displayed style -- re-detecting them against a secondary render would misplace them on the
-  // one the user is actually looking at.
-  if (opts.isPrimary) await detectAndStoreHotspots(admin, image, components, userId);
-  return { url: publicUrl, styleImages };
-}
-
-// Backfills whatever this topic is missing: the primary image if it has none at all, then any
-// other style not yet in `style_images` (e.g. a topic generated before every style was always
-// rendered, or one whose background render in `runGenerationPipeline` never finished). No-ops
-// the primary if it already exists; use regenerateTopicImage to force a fresh render of one.
-export async function ensureTopicImage(
-  admin: SupabaseClient,
-  topicId: string,
-  userId?: string | null,
-): Promise<{ imageUrl: string; alreadyHadImage: boolean }> {
-  const { topic, knowledge, components } = await loadTopicForImaging(admin, topicId);
-  const primaryStyle: IllustrationStyle = (topic.image_style as IllustrationStyle | null) ??
-    DEFAULT_ILLUSTRATION_STYLE;
-  let styleImages = (topic.style_images as StyleImages | null) ?? {};
-
-  let imageUrl = topic.image_url as string | null;
-  const alreadyHadImage = imageUrl != null;
-  if (!imageUrl) {
-    const result = await generateAndStoreTopicImage(admin, topicId, knowledge, components, primaryStyle, userId, {
-      isPrimary: true,
-      existingStyleImages: styleImages,
-    });
-    imageUrl = result.url;
-    styleImages = result.styleImages;
-  }
-
-  await renderMissingStyles(admin, topicId, knowledge, components, styleImages, primaryStyle, userId);
-
-  const crossSectionImages = (topic.cross_section_images as CrossSectionImages | null) ?? {};
-  await renderMissingCrossSections(admin, topicId, knowledge, crossSectionImages, CROSS_SECTION_STYLES, userId);
-
-  return { imageUrl, alreadyHadImage };
-}
-
 // Lazily ensures one layer variant exists for this topic -- unlike styles (always rendered in
 // the background for every topic), a layer is only ever generated the first time a client asks
 // for it, to avoid paying for 5 extra renders nobody looks at. "exterior" is just today's
@@ -534,8 +322,9 @@ export async function ensureTopicLayerImage(
   userId?: string | null,
 ): Promise<{ imageUrl: string }> {
   if (layer === DEFAULT_LAYER_TYPE) {
-    const { imageUrl } = await ensureTopicImage(admin, topicId, userId);
-    return { imageUrl };
+    const { topic } = await loadTopicForImaging(admin, topicId);
+    if (topic.image_url) return { imageUrl: topic.image_url as string };
+    throw new ApiError("This topic has no illustration yet.", "image", "Loupe", 409, true);
   }
 
   const { topic, knowledge } = await loadTopicForImaging(admin, topicId);
@@ -583,12 +372,10 @@ export async function regenerateTopicImage(
   style: IllustrationStyle,
   userId?: string | null,
 ): Promise<{ imageUrl: string }> {
-  const { topic, knowledge, components } = await loadTopicForImaging(admin, topicId);
-  const existingStyleImages = (topic.style_images as StyleImages | null) ?? {};
-  const { url: imageUrl } = await generateAndStoreTopicImage(admin, topicId, knowledge, components, style, userId, {
-    isPrimary: true,
-    existingStyleImages,
-  });
+  const { knowledge, components } = await loadTopicForImaging(admin, topicId);
+  const image = await generateImage(knowledge, style, userId);
+  const imageUrl = await addTopicPicture(admin, topicId, image, { style, primary: true });
+  await detectAndStoreHotspots(admin, image, components, userId);
   return { imageUrl };
 }
 
