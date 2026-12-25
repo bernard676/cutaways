@@ -95,11 +95,14 @@ the public library, anonymized. The client signs out locally after a 200. No rat
 POST { topicId: string, reason: "inaccurate"|"offensive"|"spam"|"sexual"|"violent"|"other", detail?: string (≤2000) }
 → 200 { ok: true }
 ```
-Inserts into `visualpedia_content_reports` (`status: open`). Rate limit: **20/hour, 60/day**.
+`visualpedia_file_report` saves the report (one open report per person and topic) and hides the topic when
+three different people have one open. A new report is then emailed (`_shared/reportEmail.ts`), without the
+reporter's name; if the email fails, the report is still saved and the error logged. Rate limit: **20/hour,
+60/day**.
 
 > **Triage:** `select * from visualpedia_content_reports where status = 'open' order by created_at;`
-> must be reviewed within 24h. To act on one: delete the topic row, or (fast follow) add a
-> `visibility`/`hidden` column and flip it.
+> must be reviewed within 24h. Then run `select visualpedia_hide_topic('<topic id>');` to take the topic down
+> or `select visualpedia_restore_topic('<topic id>');` if it is fine. Both close its reports.
 
 ---
 
@@ -253,13 +256,29 @@ things, and the old functions keep working on top of them.
    because all of them share `_shared/`.
 5. Make one new topic and watch `select kind, step, status, attempts, error from visualpedia_jobs`.
 
+### Putting report emails live
+
+This doesn't need the job queue. Order matters: every function checks `hidden_at`, so the migration goes
+before any deploy.
+
+1. Run `20261224240000_hide_reported_topics.sql`.
+2. In Resend, make a key that can only send. In Supabase → Edge Functions → Secrets, add `RESEND_API_KEY`,
+   `REPORT_EMAIL_TO` (who handles reports) and `REPORT_EMAIL_FROM` (an address on a domain verified in Resend,
+   for example `Loupe <reports@your-domain>`).
+3. Deploy `report-content`. The other functions refuse hidden topics once they are deployed with the queue;
+   until then the app can't open a hidden topic, but a direct call to a function still answers.
+4. Report a topic, check the email arrives, then restore the topic.
+
 ## Tests
 
 `supabase/tests/jobs.test.ts` runs the real migrations in an in-process Postgres and the real worker
-code against a fake OpenAI, including 100 people at once. Needs Deno, no Supabase account and no cost:
+code against a fake OpenAI, including 100 people at once. Needs Deno, no Supabase account and no cost.
+`reports.test.ts` does the same for reporting and hiding, with a fake mail service. Run both after adding a
+migration:
 
 ```bash
 deno test -A --no-check --no-lock --node-modules-dir=none supabase/tests/jobs.test.ts
+deno test -A --no-check --no-lock --node-modules-dir=none supabase/tests/reports.test.ts
 ```
 
 ## Local dev

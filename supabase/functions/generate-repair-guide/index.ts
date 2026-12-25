@@ -3,6 +3,7 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { requireVisibleTopic } from "../_shared/topics.ts";
 import { askForStructuredJSON } from "../_shared/openai.ts";
 import { assertCleanInput } from "../_shared/contentSafety.ts";
 import { ApiError, GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
@@ -101,6 +102,7 @@ Deno.serve(async (req) => {
     await assertCleanInput(part);
 
     const admin = supabaseAdmin();
+    await requireVisibleTopic(admin, topicId);
     const { data: topic } = await admin
       .from("visualpedia_topics")
       .select("title, description, structured_knowledge")

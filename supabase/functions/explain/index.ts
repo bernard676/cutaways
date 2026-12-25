@@ -3,6 +3,7 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { requireVisibleTopic } from "../_shared/topics.ts";
 import { messages } from "../_shared/openai.ts";
 import { GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
@@ -65,6 +66,7 @@ Deno.serve(async (req) => {
     }
 
     const admin = supabaseAdmin();
+    await requireVisibleTopic(admin, topicId);
 
     let cacheQuery = admin
       .from("visualpedia_topic_explanations")

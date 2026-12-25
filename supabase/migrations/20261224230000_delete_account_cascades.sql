@@ -32,9 +32,10 @@ begin
       || case when fk.required or fk.conname = 'event_stories_media_id_fkey' then 'cascade' else 'set null' end;
   end loop;
 
+  -- bash's tables aren't made by this repo, so a fresh database may not have them.
   select count(*) into leftover from pg_constraint c
   where c.contype = 'f' and c.confdeltype in ('a', 'r')
-    and c.confrelid in ('auth.users'::regclass, 'public.profiles'::regclass)
+    and c.confrelid in ('auth.users'::regclass, to_regclass('public.profiles'))
     and c.connamespace = 'public'::regnamespace;
   if leftover > 0 then
     raise exception using message = leftover || ' links still block deleting an account';

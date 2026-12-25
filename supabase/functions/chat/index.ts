@@ -3,6 +3,7 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { requireVisibleTopic } from "../_shared/topics.ts";
 import { messages } from "../_shared/openai.ts";
 import { assertCleanInput } from "../_shared/contentSafety.ts";
 import { GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
@@ -68,6 +69,7 @@ Deno.serve(async (req) => {
     await assertCleanInput(message);
 
     const admin = supabaseAdmin();
+    await requireVisibleTopic(admin, topicId);
 
     const [topicRes, historyRes] = await Promise.all([
       admin.from("visualpedia_topics").select("*").eq("id", topicId).limit(1).maybeSingle(),

@@ -3,6 +3,7 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { requireVisibleTopic } from "../_shared/topics.ts";
 import { ensureTopicImage } from "../_shared/jobs.ts";
 import { ApiError, GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
@@ -25,6 +26,7 @@ Deno.serve(async (req) => {
     if (!topicId) return jsonResponse({ error: "topicId is required" }, 400);
 
     const admin = supabaseAdmin();
+    await requireVisibleTopic(admin, topicId);
     const result = await ensureTopicImage(admin, topicId, user.id);
     return jsonResponse(result, 200);
   } catch (err) {

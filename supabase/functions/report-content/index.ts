@@ -3,10 +3,11 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { sendReportEmail } from "../_shared/reportEmail.ts";
 
 // POST { topicId: string, reason: string, detail?: string }
-// Files a moderation report against a topic (App Store guideline 1.2 — UGC). Validation is
-// centralized here rather than relying on a raw RLS'd client insert.
+// Files a moderation report against a topic (App Store guideline 1.2 — UGC) and emails the moderator.
+// The third person to report a topic hides it (see `visualpedia_file_report`).
 
 const REASONS = new Set([
   "inaccurate",
@@ -34,22 +35,21 @@ Deno.serve(async (req) => {
 
     const admin = supabaseAdmin();
 
-    const { data: topic } = await admin
-      .from("visualpedia_topics")
-      .select("id")
-      .eq("id", topicId)
-      .maybeSingle();
-    if (!topic) return jsonResponse({ error: "Topic not found" }, 404);
-
-    const { error } = await admin.from("visualpedia_content_reports").insert({
-      topic_id: topicId,
-      reporter_id: user.id,
-      reason,
-      detail: detail || null,
+    const { data: filed, error } = await admin.rpc("visualpedia_file_report", {
+      p_topic: topicId,
+      p_user: user.id,
+      p_reason: reason,
+      p_detail: detail || null,
     });
     if (error) {
-      console.error("report-content: insert failed", error.message);
+      console.error("report-content: could not save the report", error.message);
       return jsonResponse({ error: "Could not submit the report. Please try again." }, 500);
+    }
+    if (!filed) return jsonResponse({ error: "This topic isn't available." }, 404);
+
+    // Sent after the reply, so a slow mail service never holds the person up.
+    if (filed.reportId) {
+      EdgeRuntime.waitUntil(sendReportEmail({ ...filed, topicId, reason, detail: detail || null }));
     }
 
     return jsonResponse({ ok: true }, 200);
