@@ -1,7 +1,8 @@
 import { supabaseAdmin } from "./supabaseAdmin.ts";
 
 export class HttpError extends Error {
-  constructor(public status: number, message: string) {
+  // `code` lets the app react to one particular problem without reading the message.
+  constructor(public status: number, message: string, public code?: string) {
     super(message);
   }
 }

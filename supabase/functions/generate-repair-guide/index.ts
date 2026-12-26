@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
+import { readOwnKey } from "../_shared/ownKey.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { requireVisibleTopic } from "../_shared/topics.ts";
 import { askForStructuredJSON } from "../_shared/openai.ts";
@@ -88,9 +89,10 @@ Deno.serve(async (req) => {
 
   try {
     const user = await requireUser(req);
-    await enforce(user.id, "repair-guide", { perHour: 15, perDay: 40 });
-
     const body = await req.json().catch(() => ({}));
+    const ownKey = readOwnKey(body);
+    await enforce(user.id, "repair-guide", { perHour: 15, perDay: 40, spends: !ownKey });
+
     const topicId = typeof body.topicId === "string" ? body.topicId : "";
     const part = typeof body.part === "string" ? body.part.trim() : "";
     if (!topicId || !part) {
@@ -122,6 +124,7 @@ Deno.serve(async (req) => {
       },
       maxTokens: 2048,
       userId: user.id,
+      ownKey,
     });
     if (raw == null) return jsonResponse({ error: GENERIC_ERROR_MESSAGE }, 502);
 
@@ -149,10 +152,11 @@ Deno.serve(async (req) => {
       introduction: typeof raw.introduction === "string" ? raw.introduction : "",
       toolsNeeded: Array.isArray(raw.toolsNeeded) ? raw.toolsNeeded.filter((t: unknown) => typeof t === "string") : [],
       steps,
+      paidBy: ownKey ? "own" : "loupe",
     }, 200);
   } catch (err) {
     if (err instanceof HttpError) {
-      return jsonResponse({ error: err.message }, err.status);
+      return jsonResponse({ error: err.message, code: err.code }, err.status);
     }
     if (err instanceof ApiError) {
       const status = err.status === 429 || err.status >= 500 ? err.status : 502;

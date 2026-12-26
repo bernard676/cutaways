@@ -116,7 +116,7 @@ Deno.test("restoring shows it and starts the count again; hiding keeps it down",
 });
 
 Deno.test("an available topic still works in the other functions", async () => {
-  eq(await call("explain", await user(), { topicId: await topic(), level: "expert" }), { status: 200, body: { content: "saved", cached: true } }, "explain");
+  eq(await call("explain", await user(), { topicId: await topic(), level: "expert" }), { status: 200, body: { content: "saved", cached: true, paidBy: "none" } }, "explain");
 });
 
 Deno.test("mail trouble never loses the report", async () => {

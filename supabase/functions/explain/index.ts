@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
+import { readOwnKey } from "../_shared/ownKey.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { requireVisibleTopic } from "../_shared/topics.ts";
 import { messages } from "../_shared/openai.ts";
@@ -55,9 +56,10 @@ Deno.serve(async (req) => {
 
   try {
     const user = await requireUser(req);
-    await enforce(user.id, "explain", { perHour: 30, perDay: 120 });
-
     const body = await req.json().catch(() => ({}));
+    const ownKey = readOwnKey(body);
+    await enforce(user.id, "explain", { perHour: 30, perDay: 120, spends: !ownKey });
+
     const topicId = typeof body.topicId === "string" ? body.topicId : "";
     const level = typeof body.level === "string" ? body.level : "";
     const componentId = typeof body.componentId === "string" ? body.componentId : null;
@@ -78,7 +80,7 @@ Deno.serve(async (req) => {
       : cacheQuery.is("component_id", null);
     const { data: cached } = await cacheQuery.maybeSingle();
     if (cached?.content) {
-      return jsonResponse({ content: cached.content, cached: true }, 200);
+      return jsonResponse({ content: cached.content, cached: true, paidBy: "none" }, 200);
     }
 
     const { data: topic } = await admin
@@ -102,7 +104,7 @@ Deno.serve(async (req) => {
 
     const prompt = buildExplainPrompt(topic, component, level);
     const blocks = await messages(
-      { turns: [{ role: "user", content: prompt }], maxTokens: 1024, userId: user.id },
+      { turns: [{ role: "user", content: prompt }], maxTokens: 1024, userId: user.id, ownKey },
       "explain",
     );
     const content = blocks.find((b) => b.type === "text")?.text ?? "";
@@ -121,10 +123,10 @@ Deno.serve(async (req) => {
       console.warn("explain: cache insert failed", upsertError.message);
     }
 
-    return jsonResponse({ content, cached: false }, 200);
+    return jsonResponse({ content, cached: false, paidBy: ownKey ? "own" : "loupe" }, 200);
   } catch (err) {
     if (err instanceof HttpError) {
-      return jsonResponse({ error: err.message }, err.status);
+      return jsonResponse({ error: err.message, code: err.code }, err.status);
     }
     console.error("explain: unexpected error", String(err));
     return jsonResponse({ error: GENERIC_ERROR_MESSAGE }, 500);

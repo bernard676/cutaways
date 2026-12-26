@@ -1,5 +1,6 @@
 import { ApiError, throwClean } from "./errors.ts";
 import { logApiUsage } from "./apiUsage.ts";
+import { throwIfKeyProblem } from "./ownKey.ts";
 
 // Plain fetch against OpenAI's Responses API (https://api.openai.com/v1/responses).
 // One model for knowledge, chat, and vision (identify + hotspots).
@@ -25,8 +26,9 @@ async function callResponses(
   scope: string,
   silent = false,
   userId?: string | null,
+  ownKey?: string | null,
 ): Promise<any> {
-  const key = Deno.env.get("OPENAI_API_KEY");
+  const key = ownKey ?? Deno.env.get("OPENAI_API_KEY");
   if (!key) {
     throw new ApiError(
       "The server is missing its OpenAI API key.",
@@ -49,19 +51,22 @@ async function callResponses(
   });
 
   if (!res.ok) {
+    const body = await res.text();
+    if (ownKey) throwIfKeyProblem(res.status, body);
     throwClean({
       scope,
       provider: "OpenAI",
       status: res.status,
       url: ENDPOINT,
-      body: await res.text(),
+      body,
       silent,
     });
   }
 
   const json = await res.json();
   const usage = json?.usage;
-  if (usage) {
+  // These rows feed Loupe's daily budget, so what someone pays for themselves stays out.
+  if (usage && !ownKey) {
     await logApiUsage({
       userId,
       scope,
@@ -103,7 +108,7 @@ function extractBlocks(json: any): ContentBlock[] {
 
 // Plain multi-turn text conversation (chat, explain). No structured output.
 export async function messages(
-  opts: { system?: string; turns: Turn[]; maxTokens?: number; userId?: string | null },
+  opts: { system?: string; turns: Turn[]; maxTokens?: number; userId?: string | null; ownKey?: string | null },
   scope: string,
   silent = false,
 ): Promise<ContentBlock[]> {
@@ -117,6 +122,7 @@ export async function messages(
     scope,
     silent,
     opts.userId,
+    opts.ownKey,
   );
   return extractBlocks(json);
 }
@@ -139,6 +145,7 @@ export async function visionAskJSON(opts: {
   contentType: string;
   silent?: boolean;
   userId?: string | null;
+  ownKey?: string | null;
   // deno-lint-ignore no-explicit-any
 }): Promise<any | null> {
   const json = await callResponses(
@@ -162,6 +169,7 @@ export async function visionAskJSON(opts: {
     opts.scope,
     opts.silent,
     opts.userId,
+    opts.ownKey,
   );
 
   const text = extractBlocks(json).find((b) => b.type === "text")?.text;
@@ -184,6 +192,7 @@ export async function askForStructuredJSON(opts: {
   silent?: boolean;
   maxTokens?: number;
   userId?: string | null;
+  ownKey?: string | null;
   // deno-lint-ignore no-explicit-any
 }): Promise<any | null> {
   const content: Array<Record<string, unknown>> = [{ type: "input_text", text: opts.textPrompt }];
@@ -216,6 +225,7 @@ export async function askForStructuredJSON(opts: {
     opts.scope,
     opts.silent,
     opts.userId,
+    opts.ownKey,
   );
 
   const toolUse = extractBlocks(json).find((b) => b.type === "tool_use" && b.input);

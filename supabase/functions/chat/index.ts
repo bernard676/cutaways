@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
+import { readOwnKey } from "../_shared/ownKey.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { requireVisibleTopic } from "../_shared/topics.ts";
 import { messages } from "../_shared/openai.ts";
@@ -54,9 +55,10 @@ Deno.serve(async (req) => {
 
   try {
     const user = await requireUser(req);
-    await enforce(user.id, "chat", { perHour: 60 });
-
     const body = await req.json().catch(() => ({}));
+    const ownKey = readOwnKey(body);
+    await enforce(user.id, "chat", { perHour: 60, spends: !ownKey });
+
     const topicId = typeof body.topicId === "string" ? body.topicId : "";
     const message = typeof body.message === "string" ? body.message.trim() : "";
     const componentId = typeof body.componentId === "string" ? body.componentId : null;
@@ -104,22 +106,27 @@ Deno.serve(async (req) => {
     const turns = [...history, { role: "user", content: message }];
 
     // Persist the user row first.
-    await admin.from("visualpedia_chat_messages").insert({
+    const { data: asked } = await admin.from("visualpedia_chat_messages").insert({
       topic_id: topicId,
       user_id: user.id,
       role: "user",
       content: message,
       component_context_id: componentId,
-    });
+    }).select("id").maybeSingle();
 
     let reply: string;
     try {
       const blocks = await messages(
-        { system, turns, maxTokens: 1024, userId: user.id },
+        { system, turns, maxTokens: 1024, userId: user.id, ownKey },
         "chat",
       );
       reply = blocks.find((b) => b.type === "text")?.text ?? "";
     } catch (err) {
+      if (err instanceof HttpError) {
+        // Their key has a problem: the app sends the question again without it.
+        if (asked) await admin.from("visualpedia_chat_messages").delete().eq("id", asked.id);
+        throw err;
+      }
       console.error("chat: reply generation failed; persisting placeholder", String(err));
       await admin.from("visualpedia_chat_messages").insert({
         topic_id: topicId,
@@ -139,10 +146,10 @@ Deno.serve(async (req) => {
       component_context_id: componentId,
     });
 
-    return jsonResponse({ reply }, 200);
+    return jsonResponse({ reply, paidBy: ownKey ? "own" : "loupe" }, 200);
   } catch (err) {
     if (err instanceof HttpError) {
-      return jsonResponse({ error: err.message }, err.status);
+      return jsonResponse({ error: err.message, code: err.code }, err.status);
     }
     console.error("chat: unexpected error", String(err));
     return jsonResponse({ error: GENERIC_ERROR_MESSAGE }, 500);

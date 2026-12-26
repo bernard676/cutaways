@@ -166,6 +166,18 @@ op in the app — see `Loupe/docs/PRICING.md`).
 
 ---
 
+## A person's own OpenAI key
+
+`chat`, `explain`, `identify` and `generate-repair-guide` accept an optional `openaiKey` in the body and use
+it instead of Loupe's for that request. It is never stored or logged (`_shared/ownKey.ts`), and its usage
+isn't recorded, so it doesn't count toward the daily budget. The moderation check stays on Loupe's key.
+
+- Success adds `paidBy`: `own`, `loupe`, or `none` for a saved explanation.
+- A key problem returns **402** with `code` `own_key_out_of_credit` or `own_key_rejected`. Loupe's key is not
+  used instead; the app decides that. `chat` saves nothing in that case.
+
+Don't pass the key to `runJobs`: the queue also works on other people's topics.
+
 ## Shared modules (`_shared/`)
 
 | File | Purpose | Ported from |
@@ -273,12 +285,13 @@ before any deploy.
 
 `supabase/tests/jobs.test.ts` runs the real migrations in an in-process Postgres and the real worker
 code against a fake OpenAI, including 100 people at once. Needs Deno, no Supabase account and no cost.
-`reports.test.ts` does the same for reporting and hiding, with a fake mail service. Run both after adding a
-migration:
+`reports.test.ts` does the same for reporting and hiding, with a fake mail service, and `own_key.test.ts`
+for people's own OpenAI keys. Run all three after adding a migration:
 
 ```bash
 deno test -A --no-check --no-lock --node-modules-dir=none supabase/tests/jobs.test.ts
 deno test -A --no-check --no-lock --node-modules-dir=none supabase/tests/reports.test.ts
+deno test -A --no-check --no-lock --node-modules-dir=none supabase/tests/own_key.test.ts
 ```
 
 ## Local dev
