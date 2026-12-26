@@ -261,7 +261,7 @@ Order matters: the functions call the database functions, so the migrations go f
 things, and the old functions keep working on top of them.
 
 1. Check that earlier migrations match the live history (`supabase migration list`); four were renamed.
-2. Apply `20261224210000_job_queue.sql`, then `20261224210100_job_queue_cron.sql`.
+2. Apply `20261224210100_job_queue_cron.sql`. (`20261224210000_job_queue.sql` has been live since 2026-12-25.)
 3. Set the limits: `update visualpedia_app_config set images_per_minute = <OpenAI's limit>,
    daily_budget_usd = <your limit>;`. The defaults are 20 and $25. A new topic costs about $0.20.
 4. Check the topic images bucket allows `image/webp` (Dashboard → Storage), then deploy every function,
@@ -270,16 +270,12 @@ things, and the old functions keep working on top of them.
 
 ### Putting report emails live
 
-This doesn't need the job queue. Order matters: every function checks `hidden_at`, so the migration goes
-before any deploy.
+The migration and `report-content` have been live since 2026-12-25; only the emails are missing.
 
-1. Run `20261224240000_hide_reported_topics.sql`.
-2. In Resend, make a key that can only send. In Supabase → Edge Functions → Secrets, add `RESEND_API_KEY`,
+1. In Resend, make a key that can only send. In Supabase → Edge Functions → Secrets, add `RESEND_API_KEY`,
    `REPORT_EMAIL_TO` (who handles reports) and `REPORT_EMAIL_FROM` (an address on a domain verified in Resend,
    for example `Loupe <reports@your-domain>`).
-3. Deploy `report-content`. The other functions refuse hidden topics once they are deployed with the queue;
-   until then the app can't open a hidden topic, but a direct call to a function still answers.
-4. Report a topic, check the email arrives, then restore the topic.
+2. Report a topic, check the email arrives, then restore the topic.
 
 ## Tests
 
