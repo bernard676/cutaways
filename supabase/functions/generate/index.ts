@@ -10,7 +10,7 @@ import { assertCleanInput } from "../_shared/contentSafety.ts";
 import { GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
 // POST { query: string, parentContext?: string, style?: "infographic" | "sketch" }
-// Queues the topic (or joins an identical search already being made), returns { generationId }
+// Queues the topic (or joins the same search by the same person if it is still being made), returns { generationId }
 // immediately (202), then works on the queue in the background -- see `_shared/jobs.ts`. The client
 // polls the visualpedia_generations row (RLS select_own) mapping status -> progress.
 

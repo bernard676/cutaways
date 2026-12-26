@@ -6,9 +6,10 @@ const STUBS = `
   create role anon; create role authenticated; create role service_role bypassrls;
   create schema auth; create schema storage; create schema extensions; create schema cron; create schema net;
   create table auth.users (id uuid primary key default gen_random_uuid(), email text);
-  create function auth.uid() returns uuid language sql stable as $$ select null::uuid $$;
+  create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
   create table storage.buckets (id text primary key, name text, public boolean, file_size_limit bigint, allowed_mime_types text[]);
   create table storage.objects (id uuid default gen_random_uuid(), bucket_id text, name text, owner uuid);
+  alter table storage.objects enable row level security;
   create function storage.foldername(name text) returns text[] language sql as $$ select string_to_array(name, '/') $$;
   create publication supabase_realtime;
   create function cron.schedule(a text, b text, c text) returns bigint language sql as $$ select 1::bigint $$;
@@ -18,7 +19,8 @@ const STUBS = `
   -- pgvector is not loaded; embeddings are not under test.
   create function public.fake_distance(text, text) returns float8 language sql immutable as $$ select 0::float8 $$;
   create operator public.<=> (leftarg = text, rightarg = text, function = public.fake_distance);
-  grant usage on schema public, auth to anon, authenticated, service_role;`;
+  grant usage on schema public, auth, storage to anon, authenticated, service_role;
+  grant select on storage.objects to anon, authenticated;`;
 
 export async function startDatabase(): Promise<PGlite> {
   const db = new PGlite();
@@ -42,11 +44,14 @@ export async function startDatabase(): Promise<PGlite> {
   return db;
 }
 
+// Database functions that answer with rows instead of one value.
+const RETURNS_ROWS = ["visualpedia_budget", "visualpedia_picture_allowance"];
+
 const lit = (v: string) => `'${v.replaceAll("'", "''")}'`;
 function where(params: URLSearchParams): string {
   const out: string[] = [];
   for (const [col, raw] of params) {
-    if (["select", "order", "limit", "columns", "on_conflict"].includes(col)) continue;
+    if (["select", "order", "limit", "offset", "columns", "on_conflict"].includes(col)) continue;
     const not = raw.startsWith("not.");
     const [, op, val] = (not ? raw.slice(4) : raw).match(/^(\w+)\.(.*)$/s)!;
     const list = () => val.slice(1, -1).split(",").map((v) => lit(v.replaceAll('"', ""))).join(",");
@@ -66,7 +71,7 @@ export function rest(db: PGlite) {
     let sql: string, args: unknown[] = [];
     if (path.startsWith("rpc/")) {
       const fn = path.slice(4), names = Object.keys(body ?? {});
-      const table = fn === "visualpedia_budget";
+      const table = RETURNS_ROWS.includes(fn);
       const { rows: types } = await db.query<{ n: string; t: string }>(
         `select unnest(proargnames[1:pronargs]) n, unnest(string_to_array(oidvectortypes(proargtypes), ', ')) t from pg_proc where proname = $1`, [fn]);
       const cast = (n: string) => types.find((r) => r.n === n)!.t;
@@ -75,10 +80,10 @@ export function rest(db: PGlite) {
       sql = table ? `select * from ${call}` : `select ${call} as v`;
     } else {
       const cols = url.searchParams.get("select") || "*";
-      const lim = url.searchParams.get("limit"), order = url.searchParams.get("order");
+      const lim = url.searchParams.get("limit"), off = url.searchParams.get("offset"), order = url.searchParams.get("order");
       const w = where(url.searchParams), ret = headers.get("prefer")?.includes("return=representation") ? ` returning ${cols}` : "";
       if (method === "GET") {
-        sql = `select ${cols} from ${path}${w}${order ? ` order by ${order.replace(/\.(asc|desc).*/, " $1")}` : ""}${lim ? ` limit ${lim}` : ""}`;
+        sql = `select ${cols} from ${path}${w}${order ? ` order by ${order.replace(/\.(asc|desc).*/, " $1")}` : ""}${lim ? ` limit ${lim}` : ""}${off ? ` offset ${off}` : ""}`;
       } else if (method === "POST") {
         const rows = Array.isArray(body) ? body : [body], keys = Object.keys(rows[0]).map((k) => `"${k}"`).join(",");
         sql = `insert into ${path} (${keys}) select ${keys} from jsonb_populate_recordset(null::${path}, $1::jsonb)${ret}`;
@@ -95,7 +100,7 @@ export function rest(db: PGlite) {
         return (await tx.query<Record<string, unknown>>(sql, args)).rows;
       });
       // deno-lint-ignore no-explicit-any
-      let out: any = path.startsWith("rpc/") && path !== "rpc/visualpedia_budget" ? rows[0]?.v ?? null : rows;
+      let out: any = path.startsWith("rpc/") && !RETURNS_ROWS.includes(path.slice(4)) ? rows[0]?.v ?? null : rows;
       if (headers.get("accept")?.includes("pgrst.object")) {
         if (out.length !== 1) return Response.json({ message: "not one row", code: "PGRST116", details: `Results contain ${out.length} rows` }, { status: 406 });
         out = out[0];

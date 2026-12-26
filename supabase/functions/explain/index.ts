@@ -4,13 +4,13 @@ import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { readOwnKey } from "../_shared/ownKey.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
-import { requireVisibleTopic } from "../_shared/topics.ts";
+import { requireOwnTopic } from "../_shared/topics.ts";
 import { messages } from "../_shared/openai.ts";
 import { GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
 // POST { topicId: string, level: "beginner"|"intermediate"|"expert", componentId?: string }
-// Adaptive explanations: cache-first read of visualpedia_topic_explanations (shared, like the
-// knowledge graph -- see 20260913180100_topic_explanations.sql), single-turn OpenAI call on a
+// Adaptive explanations: cache-first read of visualpedia_topic_explanations (private, like
+// the topic itself -- see 20260913180100_topic_explanations.sql), single-turn OpenAI call on a
 // miss, then upsert into the cache. Single-turn / no history, unlike chat/index.ts.
 
 const LEVELS = new Set(["beginner", "intermediate", "expert"]);
@@ -68,7 +68,7 @@ Deno.serve(async (req) => {
     }
 
     const admin = supabaseAdmin();
-    await requireVisibleTopic(admin, topicId);
+    await requireOwnTopic(admin, topicId, user.id);
 
     let cacheQuery = admin
       .from("visualpedia_topic_explanations")

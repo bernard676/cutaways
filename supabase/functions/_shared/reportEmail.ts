@@ -8,8 +8,6 @@ export interface FiledReport {
   title: string;
   reason: string;
   detail: string | null;
-  people: number;
-  hidden: boolean;
 }
 
 const REASONS: Record<string, string> = {
@@ -41,17 +39,14 @@ where t.id = '${topicId}' order by r.created_at desc;
 export function reportEmail(r: FiledReport): { subject: string; text: string; html: string } {
   const title = r.title.replace(/\s+/g, " ").trim().slice(0, 120);
   const link = reviewLink(r.topicId);
-  const status = r.hidden ? "Hidden until you review it" : "Still visible to everyone";
   const rows = [
     ["Topic", title],
     ["Reason", REASONS[r.reason] ?? r.reason],
     ...(r.detail ? [["Comment", r.detail]] : []),
-    ["Open reports", String(r.people)],
-    ["Status", status],
   ];
   const next = "The link opens the topic in Supabase, with the commands to hide or restore it.";
   return {
-    subject: r.hidden ? `Reported and hidden: ${title}` : `New report: ${title}`,
+    subject: `New report: ${title}`,
     text: `${rows.map(([k, v]) => `${k}: ${v}`).join("\n")}\n\nReview it: ${link}\n\n${next}\n`,
     html: `<div style="font-family:-apple-system,'Segoe UI',sans-serif;font-size:15px;line-height:1.5;color:#1a1a1a;max-width:520px">
 <table style="border-collapse:collapse">${

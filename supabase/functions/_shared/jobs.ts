@@ -2,14 +2,15 @@ import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { TOPIC_IMAGES_BUCKET } from "./supabaseAdmin.ts";
 import { type GeneratedKnowledge, generateKnowledge } from "./knowledge.ts";
 import type { GeneratedImage } from "./openaiImage.ts";
-import { DEFAULT_ILLUSTRATION_STYLE, type IllustrationStyle } from "./infographicPrompt.ts";
+import { DEFAULT_ILLUSTRATION_STYLE, type IllustrationStyle, isPictureView, type PictureView } from "./infographicPrompt.ts";
 import {
   detectAndStoreHotspots,
-  drawVariant,
+  drawTopicPicture,
+  drawTopicView,
   loadTopicForImaging,
-  missingPictures,
   persistKnowledge,
 } from "./pipeline.ts";
+import { picturesUsedUp, requirePlus } from "./plus.ts";
 import { ApiError, GENERIC_ERROR_MESSAGE } from "./errors.ts";
 
 // The queue worker. The database (migration `job_queue`) decides what may run next and when; a
@@ -28,8 +29,8 @@ interface Job {
     query?: string;
     parentContext?: string | null;
     style?: IllustrationStyle;
+    variant?: string; // of a 'picture' job: "main" or a view
     knowledge?: GeneratedKnowledge;
-    variant?: string;
   };
 }
 
@@ -109,9 +110,12 @@ async function stepKnowledge(admin: SupabaseClient, job: Job): Promise<void> {
 }
 
 async function stepImage(admin: SupabaseClient, job: Job): Promise<void> {
-  const variant = job.payload.variant ?? "main";
-  const image = await drawVariant(admin, job.topic_id!, variant, job.user_id);
-  if (variant !== "main") return await finish(admin, job);
+  const { variant } = job.payload;
+  if (isPictureView(variant)) {
+    await drawTopicView(admin, job.topic_id!, variant, job.user_id);
+    return await finish(admin, job);
+  }
+  const image = await drawTopicPicture(admin, job.topic_id!, job.user_id);
   if (await advance(admin, job, "hotspots", { keep: true })) await stepHotspots(admin, job, image);
 }
 
@@ -123,16 +127,7 @@ async function stepHotspots(admin: SupabaseClient, job: Job, drawn?: GeneratedIm
     // Tappable parts are a bonus; the topic is complete without them.
     console.warn("jobs: hotspots failed", { topic: job.topic_id, err: String(err) });
   }
-  await finish(admin, job, missingFor(topic));
-}
-
-// deno-lint-ignore no-explicit-any
-function missingFor(topic: any): string[] {
-  return missingPictures(
-    topic.image_style ?? DEFAULT_ILLUSTRATION_STYLE,
-    topic.style_images ?? {},
-    topic.cross_section_images ?? {},
-  );
+  await finish(admin, job);
 }
 
 async function download(admin: SupabaseClient, topic: Record<string, unknown>): Promise<GeneratedImage> {
@@ -142,40 +137,54 @@ async function download(admin: SupabaseClient, topic: Record<string, unknown>): 
   return { bytes: new Uint8Array(await data.arrayBuffer()), contentType: data.type || "image/webp" };
 }
 
-// Queues whatever this topic is missing and waits for the main illustration only.
+// Returns the topic's own picture, or one of its extra views, drawing it first if it isn't there. A new view
+// needs Loupe Plus and uses one of the month's pictures; one that is already drawn stays open to its owner after the plan ends.
 export async function ensureTopicImage(
   admin: SupabaseClient,
   topicId: string,
-  userId?: string | null,
-): Promise<{ imageUrl: string; alreadyHadImage: boolean; pending: number }> {
-  const { topic } = await loadTopicForImaging(admin, topicId);
-  const alreadyHadImage = topic.image_url != null;
-  let variants = missingFor(topic);
-  if (!alreadyHadImage) {
-    // Its own generation may still be on the way to the picture; otherwise that job died.
-    const { data: job, error } = await admin.from("visualpedia_jobs").select("id")
-      .eq("id", topicId).in("status", ["queued", "running"]).maybeSingle();
-    if (error) throw error;
-    variants = job ? [] : ["main"]; // the extras follow once the main picture is done
-  }
-  const pending = variants.length === 0 ? 0 : Number(
-    await call(admin, "visualpedia_enqueue_pictures", {
-      p_topic: topicId, p_user: userId ?? null, p_variants: variants,
-    }) ?? 0,
-  );
-  if (alreadyHadImage) {
-    if (pending > 0) EdgeRuntime.waitUntil(runJobs(admin));
-    return { imageUrl: topic.image_url as string, alreadyHadImage, pending };
-  }
+  userId: string,
+  view?: PictureView,
+): Promise<{ imageUrl: string }> {
+  const saved = await savedPicture(admin, topicId, view);
+  if (saved) return { imageUrl: saved };
+  if (view) await requirePlus(admin, userId);
 
+  if (!await isBeingDrawn(admin, topicId, view)) {
+    const queued = await call(admin, "visualpedia_enqueue_pictures", {
+      p_topic: topicId, p_user: userId, p_variants: [view ?? "main"],
+    });
+    if (queued === -1) throw await picturesUsedUp(admin, userId);
+  }
   EdgeRuntime.waitUntil(runJobs(admin));
   const deadline = Date.now() + 120_000; // the request itself may take at most 150 s
   while (Date.now() < deadline) {
     await sleep(2000);
-    const { data } = await admin.from("visualpedia_topics").select("image_url").eq("id", topicId).maybeSingle();
-    if (data?.image_url) return { imageUrl: data.image_url, alreadyHadImage, pending: 1 };
+    // In this order: a picture is saved before its job ends.
+    const active = await isBeingDrawn(admin, topicId, view);
+    const imageUrl = await savedPicture(admin, topicId, view);
+    if (imageUrl) return { imageUrl };
+    if (!active) throw new ApiError("Couldn't draw this picture. Try again.", "image", "Loupe", 502, true);
   }
   throw new ApiError("The illustration is still in line. Check back in a minute.", "image", "Loupe", 429, true);
+}
+
+async function savedPicture(admin: SupabaseClient, topicId: string, view?: PictureView): Promise<string | undefined> {
+  const { data, error } = await admin.from("visualpedia_topics").select("image_url, view_images")
+    .eq("id", topicId).maybeSingle();
+  if (error) throw error;
+  return (view ? data?.view_images[view]?.url : data?.image_url) ?? undefined;
+}
+
+async function isBeingDrawn(admin: SupabaseClient, topicId: string, view?: PictureView): Promise<boolean> {
+  const jobs = [["dedupe_key", `picture:${topicId}:${view ?? "main"}`]];
+  if (!view) jobs.push(["id", topicId]); // a new topic's own job has the topic's id
+  for (const [column, value] of jobs) {
+    const { data, error } = await admin.from("visualpedia_jobs").select("id")
+      .eq(column, value).in("status", ["queued", "running"]);
+    if (error) throw error;
+    if (data.length > 0) return true;
+  }
+  return false;
 }
 
 async function setStatus(admin: SupabaseClient, jobId: string, status: string): Promise<void> {
@@ -208,8 +217,8 @@ function advance(
   });
 }
 
-async function finish(admin: SupabaseClient, job: Job, extras: string[] = []): Promise<void> {
-  await call(admin, "visualpedia_finish_job", { p_job: job.id, p_token: job.lock_token, p_extras: extras });
+async function finish(admin: SupabaseClient, job: Job): Promise<void> {
+  await call(admin, "visualpedia_finish_job", { p_job: job.id, p_token: job.lock_token, p_extras: [] });
 }
 
 const runnerUrl = () => `${Deno.env.get("SUPABASE_URL")}/functions/v1/run-jobs`;

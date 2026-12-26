@@ -3,15 +3,16 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
-import { requireVisibleTopic } from "../_shared/topics.ts";
+import { requireOwnTopic } from "../_shared/topics.ts";
 import { ensureTopicImage } from "../_shared/jobs.ts";
+import { isPictureView } from "../_shared/infographicPrompt.ts";
 import { ApiError, GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
 
-// POST { topicId: string }
-// → 200 { imageUrl, alreadyHadImage, pending }
-// Queues whichever pictures the topic is missing. Waits only for the main illustration; `pending` is
-// how many others are still being drawn, for the client to pick up later. Any authenticated user may
-// trigger this — matches the pre-hardening client behaviour.
+// POST { topicId: string, view?: "oblique" | "perspective" | "exploded" | "cutaway" }
+// → 200 { imageUrl }
+// Returns the picture of the person's own topic, or an extra view of it, drawing it first if it is missing.
+// Waits until it is ready. Drawing a view needs Loupe Plus: 402 with code `plus_required` without it,
+// or `pictures_used_up` when the month's pictures are gone.
 
 Deno.serve(async (req) => {
   const pre = handleOptions(req);
@@ -24,14 +25,16 @@ Deno.serve(async (req) => {
     const body = await req.json().catch(() => ({}));
     const topicId = typeof body.topicId === "string" ? body.topicId : "";
     if (!topicId) return jsonResponse({ error: "topicId is required" }, 400);
+    const view = body.view ?? undefined;
+    if (view !== undefined && !isPictureView(view)) return jsonResponse({ error: "a valid view is required" }, 400);
 
     const admin = supabaseAdmin();
-    await requireVisibleTopic(admin, topicId);
-    const result = await ensureTopicImage(admin, topicId, user.id);
+    await requireOwnTopic(admin, topicId, user.id);
+    const result = await ensureTopicImage(admin, topicId, user.id, view);
     return jsonResponse(result, 200);
   } catch (err) {
     if (err instanceof HttpError) {
-      return jsonResponse({ error: err.message }, err.status);
+      return jsonResponse({ error: err.message, code: err.code }, err.status);
     }
     if (err instanceof ApiError) {
       // Never relay the upstream provider's raw status as this function's own HTTP status --

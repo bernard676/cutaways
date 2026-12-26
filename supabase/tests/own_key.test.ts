@@ -45,7 +45,7 @@ const eq = (a: unknown, b: unknown, what: string) => {
 };
 const user = async () => (await one("insert into auth.users default values returning id")) as string;
 let n = 0;
-const topic = async () => (await one("insert into visualpedia_topics (slug, title, description) values ($1, 'Watch', 'd') returning id", [`t-${n++}`])) as string;
+const topic = async (owner: string) => (await one("insert into visualpedia_topics (slug, title, description, created_by) values ($1, 'Watch', 'd', $2) returning id", [`t-${n++}`, owner])) as string;
 const requests = (topicId: string) => ({
   chat: { topicId, message: "hi" },
   explain: { topicId, level: "expert" },
@@ -56,7 +56,7 @@ const spent = async (u: string) => Number(await one("select count(*) from visual
 
 Deno.test("each function uses the person's key, says so, and doesn't charge Loupe", async () => {
   const me = await user();
-  for (const [fn, body] of Object.entries(requests(await topic()))) {
+  for (const [fn, body] of Object.entries(requests(await topic(me)))) {
     const res = await call(fn, me, { ...body, openaiKey: KEY });
     eq([res.status, res.body.paidBy, used], [200, "own", [KEY]], fn);
   }
@@ -65,7 +65,7 @@ Deno.test("each function uses the person's key, says so, and doesn't charge Loup
 
 Deno.test("without a key, Loupe pays as before", async () => {
   const me = await user();
-  for (const [fn, body] of Object.entries(requests(await topic()))) {
+  for (const [fn, body] of Object.entries(requests(await topic(me)))) {
     const res = await call(fn, me, body);
     eq([res.status, res.body.paidBy, used], [200, "loupe", ["loupe-key"]], fn);
   }
@@ -73,7 +73,7 @@ Deno.test("without a key, Loupe pays as before", async () => {
 });
 
 Deno.test("a saved explanation costs nobody anything", async () => {
-  const id = await topic(), me = await user();
+  const me = await user(), id = await topic(me);
   await call("explain", me, { topicId: id, level: "expert" });
   eq([(await call("explain", me, { topicId: id, level: "expert", openaiKey: KEY })).body.paidBy, used], ["none", []], "cached");
 });
@@ -84,7 +84,7 @@ for (const [name, reply, code] of [
   ["revoked", () => Response.json({ error: { message: `Incorrect API key provided: ${KEY}` } }, { status: 401 }), "own_key_rejected"],
 ] as const) {
   Deno.test(`a key that is ${name}: the app is told, and Loupe's key isn't used instead`, async () => {
-    const id = await topic(), me = await user();
+    const me = await user(), id = await topic(me);
     refusal = reply();
     for (const [fn, body] of Object.entries(requests(id))) {
       const res = await call(fn, me, { ...body, openaiKey: KEY });
@@ -97,7 +97,8 @@ for (const [name, reply, code] of [
 
 Deno.test("OpenAI being busy is not a key problem", async () => {
   refusal = Response.json({ error: { type: "rate_limit_exceeded" } }, { status: 429 });
-  const res = await call("generate-repair-guide", await user(), { ...requests(await topic())["generate-repair-guide"], openaiKey: KEY });
+  const me = await user();
+  const res = await call("generate-repair-guide", me, { ...requests(await topic(me))["generate-repair-guide"], openaiKey: KEY });
   refusal = null;
   eq([res.status, res.body.code], [429, undefined], "busy");
 });
@@ -106,13 +107,14 @@ Deno.test("Loupe being out of credit doesn't look like the person's problem", as
   const real = globalThis.fetch;
   globalThis.fetch = (i, init) => String(i).includes("/v1/responses")
     ? Promise.resolve(Response.json({ error: { type: "insufficient_quota" } }, { status: 429 })) : real(i, init);
-  const res = await call("generate-repair-guide", await user(), requests(await topic())["generate-repair-guide"]);
+  const me = await user();
+  const res = await call("generate-repair-guide", me, requests(await topic(me))["generate-repair-guide"]);
   globalThis.fetch = real;
   eq(res.body.code, undefined, "code");
 });
 
 Deno.test("the daily budget stops Loupe's requests, not the person's own", async () => {
-  const me = await user(), id = await topic();
+  const me = await user(), id = await topic(me);
   await db.exec("update visualpedia_app_config set daily_budget_usd = 0");
   eq((await call("chat", me, requests(id).chat)).status, 429, "Loupe's");
   eq((await call("chat", me, { ...requests(id).chat, openaiKey: KEY })).status, 200, "own");
@@ -120,7 +122,7 @@ Deno.test("the daily budget stops Loupe's requests, not the person's own", async
 });
 
 Deno.test("only an OpenAI key is accepted, and no key reaches the logs or the database", async () => {
-  const me = await user(), id = await topic();
+  const me = await user(), id = await topic(me);
   for (const bad of ["sk-ant-made-up", "nonsense", "sk-a b", 5]) {
     eq([(await call("chat", me, { ...requests(id).chat, openaiKey: bad })).body.code, used], ["own_key_rejected", []], String(bad));
   }

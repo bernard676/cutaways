@@ -3,7 +3,7 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
-import { requireVisibleTopic } from "../_shared/topics.ts";
+import { requireOwnTopic } from "../_shared/topics.ts";
 import { ensureTopicLayerImage } from "../_shared/pipeline.ts";
 import { isLayerType } from "../_shared/infographicPrompt.ts";
 import { ApiError, GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
@@ -27,7 +27,7 @@ Deno.serve(async (req) => {
     if (!isLayerType(body.layer)) return jsonResponse({ error: "a valid layer is required" }, 400);
 
     const admin = supabaseAdmin();
-    await requireVisibleTopic(admin, topicId);
+    await requireOwnTopic(admin, topicId, user.id);
     const result = await ensureTopicLayerImage(admin, topicId, body.layer, user.id);
     return jsonResponse({ imageUrl: result.imageUrl, layer: body.layer }, 200);
   } catch (err) {

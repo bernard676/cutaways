@@ -3,7 +3,7 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
-import { requireVisibleTopic } from "../_shared/topics.ts";
+import { requireOwnTopic } from "../_shared/topics.ts";
 import { regenerateTopicImage } from "../_shared/pipeline.ts";
 import { DEFAULT_ILLUSTRATION_STYLE, isIllustrationStyle } from "../_shared/infographicPrompt.ts";
 import { ApiError, GENERIC_ERROR_MESSAGE } from "../_shared/errors.ts";
@@ -27,7 +27,7 @@ Deno.serve(async (req) => {
     const style = isIllustrationStyle(body.style) ? body.style : DEFAULT_ILLUSTRATION_STYLE;
 
     const admin = supabaseAdmin();
-    await requireVisibleTopic(admin, topicId);
+    await requireOwnTopic(admin, topicId, user.id);
     const result = await regenerateTopicImage(admin, topicId, style, user.id);
     return jsonResponse(result, 200);
   } catch (err) {

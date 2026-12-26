@@ -4,12 +4,14 @@ import { waitForImageSlot } from "./imageSlots.ts";
 import {
   buildCrossSectionPrompt,
   buildInfographicPrompt,
+  buildViewPrompt,
   type CrossSectionPlane,
   DEFAULT_ILLUSTRATION_STYLE,
   DEFAULT_LAYER_TYPE,
   type IllustrationStyle,
   type InfographicSubject,
   type LayerType,
+  type PictureView,
 } from "./infographicPrompt.ts";
 
 // Plain fetch against OpenAI's Images API for the infographic image
@@ -31,6 +33,15 @@ export async function generateImage(
   slotHeld = false,
 ): Promise<GeneratedImage> {
   return callImageAPI(buildInfographicPrompt(knowledge, style, layer), userId, slotHeld);
+}
+
+/// An extra view of a topic. Only the job queue draws these, so the image slot is already held.
+export function generateViewImage(
+  knowledge: InfographicSubject,
+  view: PictureView,
+  userId?: string | null,
+): Promise<GeneratedImage> {
+  return callImageAPI(buildViewPrompt(knowledge, view), userId, true);
 }
 
 /// A one-off sectional render through a user-chosen cutting plane -- see `generateCrossSection`

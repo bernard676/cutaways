@@ -42,7 +42,7 @@ export async function uniqueSlug(
   return `${normalized}-${Date.now()}`;
 }
 
-// Two searches with the same key get the same topic if one is still being made. Case, spacing and
+// The same person searching twice with the same key gets one topic if it is still being made. Case, spacing and
 // punctuation don't make a search different; non-Latin text has no slug, so it is compared as typed.
 // Hashed because a parent context can be longer than a database index allows.
 export async function generationKey(

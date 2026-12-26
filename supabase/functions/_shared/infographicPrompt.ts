@@ -540,26 +540,11 @@ const STYLE_TEMPLATES: Record<IllustrationStyle, StyleTemplate> = {
 
 // ---------------------------------------------------------------------------
 // Cross-section -- parameterized by orientation + position rather than fixed like
-// "infographic"/"sketch", so most calls are one-off (the user drags a cutting plane to an
-// arbitrary position via generateCrossSection in pipeline.ts). The two default planes (each
-// orientation at position 0.5) are the exception: those ARE persisted per style, pre-rendered
-// alongside the style renders -- see renderMissingCrossSections in pipeline.ts.
+// "infographic"/"sketch": each call is one-off (the user drags a cutting plane to an
+// arbitrary position via generateCrossSection in pipeline.ts) and nothing is saved on the topic.
 // ---------------------------------------------------------------------------
 
 export type CrossSectionOrientation = "horizontal" | "vertical";
-
-export const CROSS_SECTION_ORIENTATIONS: readonly CrossSectionOrientation[] = ["horizontal", "vertical"];
-
-/// Only infographic gets the two default cross-sections pre-rendered -- sketch's own multi-view
-/// drawing-board composition (see SKETCH_TEMPLATE) already shows the subject from several angles,
-/// so a separate sectional render adds nothing for that style. See renderMissingCrossSections in
-/// pipeline.ts.
-export const CROSS_SECTION_STYLES: readonly IllustrationStyle[] = ["infographic"];
-
-/// The fixed plane every topic gets pre-rendered at, per style x orientation -- the midpoint is
-/// the one position guaranteed to intersect something on any subject, unlike an arbitrary
-/// user-dragged position which might land outside the illustrated assembly.
-export const DEFAULT_CROSS_SECTION_POSITION = 0.5;
 
 export interface CrossSectionPlane {
   orientation: CrossSectionOrientation;
@@ -645,6 +630,70 @@ ${CALLOUT_FORMAT}
 ${numberingRules}
 
 ${CONTENT_RULES}
+
+${TEXT_RULES}
+
+Landscape composition.`;
+}
+
+// ---------------------------------------------------------------------------
+// Extra views -- the same page as the isometric infographic, seen another way
+// ---------------------------------------------------------------------------
+
+export type PictureView = "oblique" | "perspective" | "exploded" | "cutaway";
+
+const VIEW_DIRECTIVES: Record<PictureView, string> = {
+  oblique:
+    `OBLIQUE projection. The front face is parallel to the page and drawn undistorted: its circles stay circles and its right angles stay right angles. Depth recedes from it along parallel lines at 45 degrees up and to the right, at half length. Parallel edges never converge. Show the assembled subject with its outer covering partly removed, so the inner parts can be seen behind the front face.`,
+  perspective:
+    `Natural two-point PERSPECTIVE, as a person standing nearby would see it. Parallel edges converge toward two vanishing points on the horizon, and nearer parts look larger. Show the complete, assembled subject from outside with nothing cut away.`,
+  exploded:
+    `EXPLODED isometric view. Every component is separated from its neighbours and moved outward along the axis on which it is assembled, in the order it goes together. Each component is complete, undamaged and clear of the others, and keeps its true relative size and orientation. Thin, light dashed lines show the path along which each one slides into place. Parallel edges never converge. Nothing is cut open.`,
+  cutaway:
+    `Half-section CUTAWAY. One flat vertical cut runs through the middle of the whole subject and the near half is removed, seen almost straight on and slightly from above. The cut surfaces are clean, flat and lightly tinted, so solid material reads clearly against empty space. Everything inside is visible in its working position.`,
+};
+
+export function isPictureView(value: unknown): value is PictureView {
+  return typeof value === "string" && Object.hasOwn(VIEW_DIRECTIVES, value);
+}
+
+export function buildViewPrompt(knowledge: InfographicSubject, view: PictureView): string {
+  const calloutList = knowledge.components.map((c, i) => `${i + 1}. ${c.name} — ${c.does}`).join("\n");
+  // The shared blocks were written for a cutaway, which most views are not.
+  const plain = (block: string) =>
+    view === "cutaway" ? block : block
+      .replace("architectural cutaway, ", "").replace("isometric cutaway, ", "").replaceAll("cutaway", "illustration");
+
+  return `ROLE
+You are a technical illustrator producing one page of a museum-quality educational engineering series: a confident, large-scale illustration rich in accurate detail.
+
+VIEW -- this is a hard requirement and overrides any viewpoint mentioned elsewhere
+${VIEW_DIRECTIVES[view]}
+
+${plain(INFOGRAPHIC_STYLE.replace("isometric cutaway, ", ""))}
+
+LAYOUT
+One illustration fills the canvas, whole and uncropped, with an even white margin. There is no side column, panel, inset or second drawing.
+
+${plain(INFOGRAPHIC_GRAPHIC_DESIGN)}
+
+${INFOGRAPHIC_TYPOGRAPHY}
+
+SUBJECT (what to draw; take the viewpoint from VIEW)
+${knowledge.imagePrompt}
+
+${plain(buildMaterialRealism(knowledge.materials))}
+
+${plain(CALLOUT_FORMAT)}
+
+Components (number, name — description, for your understanding only):
+${calloutList}
+
+NUMBERING INTEGRITY -- this is a hard requirement
+- Mark each component that is visible in this view with its own number from the list above, exactly once.
+- Leave out the number of a component that this view hides. Never renumber the others and never invent one.
+
+${plain(CONTENT_RULES)}
 
 ${TEXT_RULES}
 

@@ -5,18 +5,14 @@ import {
   generateKnowledge,
   structuredKnowledge,
 } from "./knowledge.ts";
-import { generateCrossSectionImage, generateImage, type GeneratedImage } from "./openaiImage.ts";
+import { generateCrossSectionImage, generateImage, type GeneratedImage, generateViewImage } from "./openaiImage.ts";
 import {
-  type CrossSectionOrientation,
-  CROSS_SECTION_ORIENTATIONS,
-  CROSS_SECTION_STYLES,
   type CrossSectionPlane,
-  DEFAULT_CROSS_SECTION_POSITION,
   DEFAULT_ILLUSTRATION_STYLE,
   DEFAULT_LAYER_TYPE,
-  ILLUSTRATION_STYLES,
   type IllustrationStyle,
   type LayerType,
+  type PictureView,
 } from "./infographicPrompt.ts";
 import { detectHotspots } from "./hotspots.ts";
 import { uniqueSlug } from "./slug.ts";
@@ -49,28 +45,11 @@ export async function uploadTopicImage(
   return { publicUrl, path };
 }
 
-interface StyleImageEntry {
-  url: string;
-  storagePath: string;
-}
-type StyleImages = Partial<Record<IllustrationStyle, StyleImageEntry>>;
-
 interface LayerImageEntry {
   url: string;
   storagePath: string;
 }
 type LayerImages = Partial<Record<LayerType, LayerImageEntry>>;
-
-interface CrossSectionImageEntry {
-  url: string;
-  storagePath: string;
-}
-// [style][orientation] -- the two default planes (position 0.5) every eligible style gets, so they
-// can sit in the client's carousel. Distinct from the arbitrary-position render of
-// generateCrossSection below, which is never saved on the topic.
-type CrossSectionImages = Partial<
-  Record<IllustrationStyle, Partial<Record<CrossSectionOrientation, StyleImageEntry>>>
->;
 
 // Advisory lock (a claim timestamp, not a plain boolean) so two people asking for the same layer
 // don't both pay for it. A claim older than the TTL is treated as abandoned.
@@ -99,62 +78,51 @@ async function releaseLayerRendering(admin: SupabaseClient, topicId: string) {
   if (error) console.warn("generation: layer-render release failed", { topicId, error: error.message });
 }
 
-// Pictures a finished topic should have but doesn't, as job variants ("style:sketch",
-// "section:infographic:horizontal"). The queue draws them when there is room.
-export function missingPictures(
-  primaryStyle: IllustrationStyle,
-  styleImages: StyleImages,
-  crossSectionImages: CrossSectionImages,
-): string[] {
-  const styles = ILLUSTRATION_STYLES.filter((s) => s !== primaryStyle && !styleImages[s])
-    .map((s) => `style:${s}`);
-  const sections = CROSS_SECTION_STYLES.flatMap((s) =>
-    CROSS_SECTION_ORIENTATIONS.filter((o) => !crossSectionImages[s]?.[o]).map((o) => `section:${s}:${o}`)
-  );
-  return [...styles, ...sections];
-}
-
 export async function addTopicPicture(
   admin: SupabaseClient,
   topicId: string,
   image: GeneratedImage,
-  opts: { style: IllustrationStyle; orientation?: CrossSectionOrientation; primary?: boolean },
+  opts: { style: IllustrationStyle },
 ): Promise<string> {
   const { publicUrl, path } = await uploadTopicImage(admin, topicId, image);
   const { error } = await admin.rpc("visualpedia_add_topic_picture", {
     p_topic: topicId,
     p_style: opts.style,
-    p_orientation: opts.orientation ?? null,
+    p_orientation: null, // only pictures of older topics have one
     p_url: publicUrl,
     p_path: path,
-    p_primary: opts.primary ?? false,
+    p_primary: true,
   });
   if (error) throw error;
   return publicUrl;
 }
 
-// Draws one job variant and saves it on the topic.
-export async function drawVariant(
+// Draws a topic's one picture, the isometric cutaway, and saves it on the topic.
+export async function drawTopicPicture(
   admin: SupabaseClient,
   topicId: string,
-  variant: string,
   userId: string | null | undefined,
 ): Promise<GeneratedImage> {
   const { topic, knowledge } = await loadTopicForImaging(admin, topicId);
-  const [type, name, orientation] = variant.split(":");
-  const style = (type === "main" ? topic.image_style ?? DEFAULT_ILLUSTRATION_STYLE : name) as IllustrationStyle;
-  if (type === "section") {
-    const plane = {
-      orientation: orientation as CrossSectionOrientation,
-      position: DEFAULT_CROSS_SECTION_POSITION,
-    };
-    const image = await generateCrossSectionImage(knowledge, plane, style, userId, true);
-    await addTopicPicture(admin, topicId, image, { style, orientation: plane.orientation });
-    return image;
-  }
+  const style = (topic.image_style as IllustrationStyle | null) ?? DEFAULT_ILLUSTRATION_STYLE;
   const image = await generateImage(knowledge, style, userId, DEFAULT_LAYER_TYPE, true);
-  await addTopicPicture(admin, topicId, image, { style, primary: type === "main" });
+  await addTopicPicture(admin, topicId, image, { style });
   return image;
+}
+
+// Draws one extra view and saves it next to the topic's own picture.
+export async function drawTopicView(
+  admin: SupabaseClient,
+  topicId: string,
+  view: PictureView,
+  userId: string | null | undefined,
+): Promise<void> {
+  const { knowledge } = await loadTopicForImaging(admin, topicId);
+  const { publicUrl, path } = await uploadTopicImage(admin, topicId, await generateViewImage(knowledge, view, userId));
+  const { error } = await admin.rpc("visualpedia_add_topic_view", {
+    p_topic: topicId, p_view: view, p_url: publicUrl, p_path: path,
+  });
+  if (error) throw error;
 }
 
 // Best-effort — a failure is a no-op + a warning log.
@@ -308,8 +276,7 @@ export async function loadTopicForImaging(admin: SupabaseClient, topicId: string
   };
 }
 
-// Lazily ensures one layer variant exists for this topic -- unlike styles (always rendered in
-// the background for every topic), a layer is only ever generated the first time a client asks
+// Lazily ensures one layer variant exists for this topic -- a layer is only ever generated the first time a client asks
 // for it, to avoid paying for 5 extra renders nobody looks at. "exterior" is just today's
 // primary illustration (no new render, no new column write); every other layer is generated
 // once, cached in `layer_images`, and returned as-is on every later call. No hotspot detection
@@ -374,15 +341,14 @@ export async function regenerateTopicImage(
 ): Promise<{ imageUrl: string }> {
   const { knowledge, components } = await loadTopicForImaging(admin, topicId);
   const image = await generateImage(knowledge, style, userId);
-  const imageUrl = await addTopicPicture(admin, topicId, image, { style, primary: true });
+  const imageUrl = await addTopicPicture(admin, topicId, image, { style });
   await detectAndStoreHotspots(admin, image, components, userId);
   return { imageUrl };
 }
 
 // A one-off sectional render through a user-chosen cutting plane. Unlike ensureTopicImage /
 // regenerateTopicImage, this never touches `visualpedia_topics` or hotspots -- it's an
-// exploratory, parameterized render (infinite possible planes, not one of the two fixed default
-// planes every style gets pre-rendered at, see renderMissingCrossSections), so it's just
+// exploratory, parameterized render (infinite possible planes), so it's just
 // uploaded to storage and its URL handed back directly. Rendered in whichever style the topic is
 // currently displaying, so an exploratory slice always matches what's on screen.
 export async function generateCrossSection(

@@ -3,11 +3,11 @@ import { handleOptions, jsonResponse } from "../_shared/cors.ts";
 import { HttpError, requireUser } from "../_shared/auth.ts";
 import { enforce } from "../_shared/rateLimit.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { requireOwnTopic } from "../_shared/topics.ts";
 import { sendReportEmail } from "../_shared/reportEmail.ts";
 
 // POST { topicId: string, reason: string, detail?: string }
-// Files a moderation report against a topic (App Store guideline 1.2 — UGC) and emails the moderator.
-// The third person to report a topic hides it (see `visualpedia_file_report`).
+// Files a report about one of the person's own topics and emails the moderator.
 
 const REASONS = new Set([
   "inaccurate",
@@ -34,6 +34,7 @@ Deno.serve(async (req) => {
     if (!REASONS.has(reason)) return jsonResponse({ error: "invalid reason" }, 400);
 
     const admin = supabaseAdmin();
+    await requireOwnTopic(admin, topicId, user.id);
 
     const { data: filed, error } = await admin.rpc("visualpedia_file_report", {
       p_topic: topicId,

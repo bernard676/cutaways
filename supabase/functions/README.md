@@ -32,7 +32,8 @@ POST { query: string (≤200 chars), parentContext?: string }
 → 202 { generationId: string }
 ```
 Inserts a `visualpedia_generations` row attached to a job, returns immediately, then works on the
-queue in `EdgeRuntime.waitUntil`. If the same search is already being made, the row joins that job.
+queue in `EdgeRuntime.waitUntil`. If the same person is already having the
+same search made, the row joins that job.
 
 1. `knowledge` — OpenAI forced tool call, schema `_shared/knowledge.ts:KNOWLEDGE_JSON_SCHEMA`; insert
    topic + components + relationships (service role, `created_by = user`)
@@ -40,19 +41,20 @@ queue in `EdgeRuntime.waitUntil`. If the same search is already being made, the 
    `visualpedia-topic-images/{topicId}/{uuid}.webp` → set `image_url` / `image_storage_path`
 3. `hotspots` — OpenAI vision → `visualpedia_components.metadata.bbox`; then `complete` (with
    `topic_id`), or `failed` (with `error`)
-4. the missing style and cross-sections, each its own low-priority job
 
 The client polls the `visualpedia_generations` row (RLS `select_own`) and maps `status` to its
 progress UI. Rate limit: **10/hour, 40/day** per user.
 
 ### `ensure-topic-image` — backfill a missing infographic
 ```
-POST { topicId: string }
-→ 200 { imageUrl: string, alreadyHadImage: bool, pending: number }
+POST { topicId: string, view?: "oblique"|"perspective"|"exploded"|"cutaway" }
+→ 200 { imageUrl: string }
 ```
-Queues the pictures the topic is missing and waits only for the main one. `pending` = others still
-being drawn. Any authenticated user may call it (matches the old
-client behaviour). Rate limit: **10/hour, 40/day**.
+Returns the topic's isometric picture, or that extra view, drawing it first if it is missing. Drawing a view needs
+Loupe Plus (`_shared/plus.ts`; 402 `plus_required` without it) and uses one of the
+month's 25 pictures (402 `pictures_used_up`; `visualpedia_picture_allowance`); a drawn one stays available. To try views before
+purchases exist, add your account to `visualpedia_plus_members`. Only for the topic's owner, like every
+function that takes a topic id (`_shared/topics.ts:requireOwnTopic`; others get a 404). Rate limit: **10/hour, 40/day**.
 
 ### `run-jobs` — start a queue worker
 ```
@@ -86,17 +88,16 @@ POST (no body)
 ```
 `auth.admin.deleteUser(userId)`. FK cascades clean the user's private rows
 (`visualpedia_generations` / `_bookmarks` / `_search_history` / `_chat_messages` /
-`_rate_limits` / `_user_blocks`; `_content_reports.reporter_id` → null).
-`visualpedia_topics.created_by` is `on delete set null`, so topics the user created stay in
-the public library, anonymized. The client signs out locally after a 200. No rate limit.
+`_rate_limits` / `_user_blocks`; `visualpedia_topics` with their parts, chats and reports / `visualpedia_jobs`). The topics' picture
+files are listed first, so nothing is deleted if that fails, and removed after the login. The client signs out locally after a 200. No rate limit.
 
 ### `report-content` — UGC moderation report (App Store 1.2)
 ```
 POST { topicId: string, reason: "inaccurate"|"offensive"|"spam"|"sexual"|"violent"|"other", detail?: string (≤2000) }
 → 200 { ok: true }
 ```
-`visualpedia_file_report` saves the report (one open report per person and topic) and hides the topic when
-three different people have one open. A new report is then emailed (`_shared/reportEmail.ts`), without the
+`visualpedia_file_report` saves the report (one open report per person and topic). People can only report
+their own topics, because they see no others. A new report is then emailed (`_shared/reportEmail.ts`), without the
 reporter's name; if the email fails, the report is still saved and the error logged. Rate limit: **20/hour,
 60/day**.
 
@@ -137,8 +138,7 @@ Rate limit: **10/hour, 30/day**.
 POST { topicId: string, level: "beginner"|"intermediate"|"expert", componentId?: string }
 → 200 { content: string, cached: bool }
 ```
-Cache-first against `visualpedia_topic_explanations` (a shared cache like the knowledge graph —
-`SELECT` for any authenticated user, no client insert/update). On a miss: load the topic (+
+Cache-first against `visualpedia_topic_explanations` (private like its topic; no client insert/update). On a miss: load the topic (+
 component if given), build a level-conditioned system prompt (mirrors `chat`'s
 `buildSystemPrompt` but single-turn, no history), one unforced OpenAI call, upsert the cache
 row. A concurrent duplicate insert on the same `(topic_id, component_id, level)` is a benign
@@ -176,7 +176,7 @@ isn't recorded, so it doesn't count toward the daily budget. The moderation chec
 - A key problem returns **402** with `code` `own_key_out_of_credit` or `own_key_rejected`. Loupe's key is not
   used instead; the app decides that. `chat` saves nothing in that case.
 
-Don't pass the key to `runJobs`: the queue also works on other people's topics.
+Don't pass the key to `runJobs`: a worker also works on other people's topics.
 
 ## Shared modules (`_shared/`)
 
@@ -263,10 +263,21 @@ things, and the old functions keep working on top of them.
 1. Check that earlier migrations match the live history (`supabase migration list`); four were renamed.
 2. Apply `20261224210100_job_queue_cron.sql`. (`20261224210000_job_queue.sql` has been live since 2026-12-25.)
 3. Set the limits: `update visualpedia_app_config set images_per_minute = <OpenAI's limit>,
-   daily_budget_usd = <your limit>;`. The defaults are 20 and $25. A new topic costs about $0.20.
+   daily_budget_usd = <your limit>;`. The defaults are 20 and $25. A new topic costs about $0.04.
 4. Check the topic images bucket allows `image/webp` (Dashboard → Storage), then deploy every function,
    because all of them share `_shared/`.
 5. Make one new topic and watch `select kind, step, status, attempts, error from visualpedia_jobs`.
+
+### Putting private topics live
+
+`20261226100000_private_topics.sql` limits topics to the person who made them, deletes them with the account, stops
+people sharing a job and stops picture files being listed. Put the job queue live first (or at the same time).
+
+1. Apply it and `20261226110000_topic_views.sql`, then deploy **every** function straight away. Until they are deployed, the old functions
+   still accept other people's topic ids.
+2. Release the matching app version, and publish the updated privacy policy.
+3. With two accounts: a topic made in one must not appear in the other's search. Then delete a test account and
+   check that its folders are gone from the topic images bucket.
 
 ### Putting report emails live
 
@@ -282,12 +293,14 @@ The migration and `report-content` have been live since 2026-12-25; only the ema
 `supabase/tests/jobs.test.ts` runs the real migrations in an in-process Postgres and the real worker
 code against a fake OpenAI, including 100 people at once. Needs Deno, no Supabase account and no cost.
 `reports.test.ts` does the same for reporting and hiding, with a fake mail service, and `own_key.test.ts`
-for people's own OpenAI keys. Run all three after adding a migration:
+for people's own OpenAI keys. `private_topics.test.ts` covers deleting an account with its topics and files. Run all
+four after adding a migration:
 
 ```bash
 deno test -A --no-check --no-lock --node-modules-dir=none supabase/tests/jobs.test.ts
 deno test -A --no-check --no-lock --node-modules-dir=none supabase/tests/reports.test.ts
 deno test -A --no-check --no-lock --node-modules-dir=none supabase/tests/own_key.test.ts
+deno test -A --no-check --no-lock --node-modules-dir=none supabase/tests/private_topics.test.ts
 ```
 
 ## Local dev
